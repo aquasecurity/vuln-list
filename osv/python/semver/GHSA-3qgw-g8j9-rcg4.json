@@ -1,0 +1,110 @@
+{
+  "id": "GHSA-3qgw-g8j9-rcg4",
+  "modified": "2026-12-01T19:15:03.122606776Z",
+  "published": "2026-12-01T19:08:01Z",
+  "aliases": [
+    "CVE-2026-140095"
+  ],
+  "summary": "python-semver: Super-quadratic ReDoS in _LAST_NUMBER via attacker-controlled version strings",
+  "details": "## Summary\n`python-semver/python-semver` is the Python Semantic Versioning library published on PyPI as `semver`. At `src/semver/version.py:95` it defines:\n\n```python\n_LAST_NUMBER = re.compile(r\"(?:[^\\d]*(\\d+)[^\\d]*)+\")\n```\n\nThe pattern is used by `bump_build()` to find and increment the last numeric component of a version string's build metadata. Its outer repeated group `(?:[^\\d]*(\\d+)[^\\d]*)+` contains two unbounded `[^\\d]*` quantifiers plus `\\d+`, and adjacent repetitions can consume the same run of non-digit characters. When the build metadata is a long alphabetic string with no digits, the engine must try an enormous number of ways to divide that run among the quantifiers before the overall match fails, producing super-quadratic catastrophic backtracking, a CWE-1333 (Inefficient Regular Expression Complexity / ReDoS) condition.\n\nThe vulnerability is reachable end to end through the public API `semver.Version.parse(\"1.0.0+\" + \"a\" * N).bump_build()`: the library's `BUILD_IDENTIFIER` rule is `[0-9a-zA-Z-]+`, so an arbitrarily long all-letter build identifier parses successfully and is then passed to the vulnerable search. The untrusted input surface is any version string supplied by an external party: package manifests and dependency constraints, version validation in CI and release pipelines, registry metadata, SBOM imports, update-check services, and multi-tenant version-policy validation. A roughly 32 KB build identifier blocks the parsing process for about 15 seconds, and longer values reach minute scale. Python's regular-expression engine cannot be interrupted by a timeout during that work.\n\nThe ambiguity inside `_LAST_NUMBER` is structural: the trailing `[^\\d]*` of one iteration and the leading `[^\\d]*` of the next iteration can consume the same characters, and there is no separator that forces a unique division. With no digit anywhere in the input, the engine keeps generating new candidate partitions for the outer `+`, each of which must then fail at the mandatory digits, until the search has explored a combinatorial number of possibilities. The control run with interleaved digits confirms that the presence of a matchable `\\d` collapses the search to linear time.\n\n## Affected version\n- Repository: `python-semver/python-semver`; package: `semver`.\n- Affected release: latest release tag `3.1.0`, with master HEAD `f3c7138120d7f49e190bd7c555c6e7eb155b482d`; the pattern is present in both and unfixed.\n- Regex definition: `src/semver/version.py:95`.\n- Trigger chain: `src/semver/version.py:424` (`bump_build()`) calls `src/semver/version.py:452` (`_increment_string(self._build)`), which calls `Version._LAST_NUMBER.search(string)` at `src/semver/version.py:324` inside `_increment_string` (lines 313-329).\n- Affected public entry point: `semver.Version.parse(version_string).bump_build()`, and any other public path that eventually calls `_increment_string`.\n\n## Reproduction and timing\nAll timings below were measured under CPython 3.12 with python-semver 3.1.0 in a controlled local environment. Isolated regex measurements are listed separately from the end-to-end public-API measurements.\n\nIsolated `_LAST_NUMBER` search on a payload of `'a' * N` with no digits:\n\n```\nn=1000   len=1000     7.34 ms\nn=2000   len=2000    40.98 ms\nn=4000   len=4000   161.87 ms\nn=8000   len=8000   495.65 ms\nn=16000  len=16000 1932.34 ms\nn=32000  len=32000 16038.80 ms\n```\n\nEnd-to-end via the public API `Version.parse('1.0.0+' + 'a' * N).bump_build()` (first measurement series):\n\n```\nN=1000    8.1 ms\nN=2000   30.5 ms  x3.8\nN=4000  124.7 ms  x4.1\nN=8000  459.2 ms  x3.7\nN=16000 2001 ms   x4.4\nN=32000 15177 ms  x7.6\n```\n\nA second end-to-end measurement series of the same call, recorded in the detailed evidence, gives:\n\n```\nN=1000    7.31 ms\nN=2000   29.48 ms\nN=4000  120.50 ms\nN=8000  517.93 ms\nN=16000 2091.86 ms\nN=32000 15655.43 ms\n```\n\nThe roughly fourfold cost for each doubling up to 16000 characters, followed by a larger factor at 32000, is consistent with quadratic behaviour that becomes super-quadratic at larger sizes. A control run using a payload of `'a1' * N`, which does contain digits, stays linear and confirms that the blowup is specifically triggered by a long run with no `\\d` match:\n\n```\nn=1000  len=2000    0.68 ms\nn=4000  len=8000    2.08 ms\nn=16000 len=32000  11.46 ms\n```\n\n## Reachability\nNo special configuration is needed. A caller passes a syntactically valid semantic version whose build component is a long run of letters; `Version.parse` accepts it because `BUILD_IDENTIFIER` is `[0-9a-zA-Z-]+` and imposes no length limit. Calling `bump_build()` then reads `self._build`, passes it to `_increment_string`, and reaches `_LAST_NUMBER.search`. Because the version string itself is attacker-controlled in many integration paths, an external party can choose both that it parses successfully and that the subsequent increment becomes arbitrarily expensive. There is no input length validation at the parse, build, or increment stages, and the search cannot be aborted once it starts backtracking.\n\nIn practice the untrusted version string can arrive through a `requirements.txt` or lock file submitted for analysis, a tag or version number checked by a release pipeline, registry or SBOM metadata imported from a third party, an update-check response, or a tenant-supplied policy in a multi-tenant service. In each case the caller typically parses first and only afterwards decides whether the version is acceptable, so an attacker does not need the string to survive validation: successful parsing with an expensive subsequent increment is enough.\n\n## Impact\nThe principal consequence is denial of service. A single call with a 32 KB all-letter build identifier consumes about 15 seconds of CPU in the parsing process; a small number of concurrent calls can occupy all available workers and make a service unresponsive. The trigger is a valid version string, so it passes ordinary validation, and the amplification ratio is severe: doubling the input roughly quadruples the cost, with a worse factor at the largest measured size. The affected code sits in a public parsing and increment API, so any downstream application that consumes untrusted version strings from manifests, registry metadata, CI inputs, or client submissions is exposed. This is rated High because the input threshold is low, the amplification is clearly measured, the path is public API, and no privileges are required; the impact is availability only, with no data disclosure or code execution, so it is not Critical.\n\nThe measured progression illustrates the risk: about 8 ms at 1000 characters, just over 2 seconds at 16000, and roughly 15 seconds at 32000. A service that accepts version strings over the network can therefore be pushed from negligible latency to a full CPU stall by a single modest payload, and the super-quadratic step at the largest size means the effect grows faster than the amount of data sent.\n\n## Suggested fix\n- Rewrite the pattern to remove ambiguity. The goal is simply to obtain the last run of digits, so use `re.compile(r'\\d+')` with `finditer` and keep the final match, use a bounded-backtracking form such as `(\\d+)(?!.*\\d)`, or perform a hand-written right-to-left scan. Preserve the existing `_increment_string` semantics for `match.group(1)` and `match.span(1)`.\n- Apply a reasonable length limit, for example 256 bytes, to the overall version string and to the build and prerelease components in `Version.parse` and `bump_build`, rejecting longer values outright.\n- Add timing or timeout regression tests for long all-non-digit build strings such as `'a' * N`, so a future reintroduction of the nested quantifier is caught.\n- Where a service exposes version parsing to external callers, add timeouts, rate limits, and input size checks on the calling side, and avoid unbounded increment operations on untrusted paths.\n- Add static regular-expression complexity scanning to CI and scan the rest of the library for unbounded quantifiers inside repeated groups.\n\nTaken together, rewriting the expression and bounding the input length remove both the computational flaw and the ability of an attacker to feed it an arbitrarily large value. The regression test should include the all-letter build identifier as well as other digit-free strings, since the vulnerable condition is the absence of a digit rather than the specific character used.\n\n## Disclosure\n\nReported by Jiawei Guo (GitHub: plailenceGrill).",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "semver",
+        "purl": "pkg:pypi/semver"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "3.1.3"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "0.0.1",
+        "0.0.2",
+        "2.0.0",
+        "2.0.1",
+        "2.0.2",
+        "2.1.0",
+        "2.1.1",
+        "2.1.2",
+        "2.10.0",
+        "2.10.1",
+        "2.10.2",
+        "2.11.0",
+        "2.12.0",
+        "2.13.0",
+        "2.2.0",
+        "2.2.1",
+        "2.3.0",
+        "2.3.1",
+        "2.4.0",
+        "2.4.1",
+        "2.4.2",
+        "2.5.0",
+        "2.6.0",
+        "2.7.0",
+        "2.7.1",
+        "2.7.2",
+        "2.7.3",
+        "2.7.4",
+        "2.7.5",
+        "2.7.6",
+        "2.7.7",
+        "2.7.8",
+        "2.7.9",
+        "2.8.0",
+        "2.8.1",
+        "2.9.0",
+        "2.9.1",
+        "3.0.0",
+        "3.0.0.dev1",
+        "3.0.0.dev2",
+        "3.0.0.dev3",
+        "3.0.0.dev4",
+        "3.0.0rc1",
+        "3.0.1",
+        "3.0.2",
+        "3.0.3",
+        "3.0.4",
+        "3.1.0",
+        "3.1.1",
+        "3.1.2"
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 3.1.2",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-3qgw-g8j9-rcg4/GHSA-3qgw-g8j9-rcg4.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/python-semver/python-semver/security/advisories/GHSA-3qgw-g8j9-rcg4"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-140095"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/python-semver/python-semver/commit/fbf1e8f21c050256579de9199e53b6807e49014a"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/python-semver/python-semver"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/python-semver/python-semver/releases/tag/3.1.3"
+    }
+  ]
+}
