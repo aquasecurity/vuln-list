@@ -1,0 +1,81 @@
+{
+  "id": "GHSA-vf52-ppm4-c35w",
+  "modified": "2026-12-02T22:30:03.163789553Z",
+  "published": "2026-12-02T22:26:24Z",
+  "summary": "OpenTelemetry Collector gRPC zstd decoder permits pre-authentication memory exhaustion",
+  "details": "## Summary\n\nThe OTLP/HTTP and OTLP/gRPC receive paths decode zstd-compressed requests without limiting the decoder's history window. A sender declares that window in a single header byte, and the decoder allocates it before producing any output. A tiny (about 10-byte) request can therefore make the collector allocate about 0.5 GiB of memory. Repeated requests can exhaust memory and crash the collector. No credentials are required on gRPC, even when receiver authentication is configured; HTTP requires passing authentication when enabled.\n\nUsers are only affected if their application collector config includes a component that serves requests through `confighttp` or `configgrpc`, such as an `otlp` receiver with the `http` or `grpc` protocol. For HTTP, zstd must be among the accepted `compression_algorithms`, which it is by default (`[\"\", \"gzip\", \"zstd\", \"zlib\", \"snappy\", \"deflate\", \"lz4\"]`). For gRPC, zstd is always offered by the server.\n\n## Details\n\nThe zstd frame format lets the sender declare the decoder's window size in one header byte. The klauspost/compress decoder allocates a buffer of about that size on the first block, and the library default allows windows up to 512 MiB. The collector built its decoders without `zstd.WithDecoderMaxWindow`:\n\n- **HTTP** (`config/confighttp/compression.go`): the zstd reader was created with only `WithDecoderConcurrency(1)`.\n- **gRPC** (`config/configgrpc/internal/grpccompression/zstd`): the encoder's window was capped at 512 KiB, but the decoder, which is the side an attacker controls, was left at the default.\n\nThe size limits from CVE-2024-36129 (`max_request_body_size` and `max_recv_msg_size_mib`) did not help. They cap the decompressed output read from the decoder, but this allocation happens inside the decoder, before any output exists. Pooled decoders also keep their large buffer for as long as they stay in the pool.\n\nOn gRPC, grpc-go decompresses the message in the transport before any interceptor runs. A receiver configured with an `auth` extension still allocates the memory for an unauthenticated request before rejecting it. On HTTP the authentication interceptor runs first, so the attack needs valid credentials there, such as a tenant, an agent or a leaked token.\n\nA minimal frame (10 bytes) that triggers it: `28 b5 2f fd 00 98 09 00 00 41`. Its window descriptor declares a 512 MiB window. The reporter measured a heap increase of about 513 MiB from reading one byte.\n\nThe fix (#16281) bounds the decoder window by the limit the server already enforces. HTTP derives the bound from `max_request_body_size`, and gRPC from `max_recv_msg_size_mib`. The bound never goes below 8 MiB, so frames from default encoders still decode, and never exceeds the library's 512 MiB ceiling. Oversized frames are rejected before any allocation.\n\n## Impact\n\n- **Availability (high):** a remote attacker who can reach an affected receiver can force large allocations with very small requests and make the collector run out of memory. That stops all telemetry collection through that collector.\n- **gRPC:** exploitable without credentials, even when the receiver requires authentication.\n- **HTTP:** exploitable by any sender that passes authentication, or by anyone if no authentication is configured.\n- After the fix, a request can still drive an allocation up to the configured size limit. That is at least 8 MiB, and `max_request_body_size` or `max_recv_msg_size_mib` otherwise. Keep those limits sensible.\n  - Note: The registered compressor is process-wide. The patch selects the largest configured server receive limit, with an 8 MiB floor and the library ceiling.\n\n## Mitigation\n\nUpgrade to collector v0.165.0 or later. The fixed modules are:\n\n- `go.opentelemetry.io/collector/config/confighttp` v1.71.0\n- `go.opentelemetry.io/collector/config/configgrpc` v1.71.0\n\nIf an application builds a custom distribution with `ocb`, rebuild it against these versions or newer. Lowering `max_request_body_size` and `max_recv_msg_size_mib` on the fixed versions also limits how large the window can be.\n\n## Workarounds\n\nIf users can't upgrade immediately:\n\n- **HTTP:** remove `zstd` from `compression_algorithms` on every server that accepts remote traffic, for example `compression_algorithms: [\"\", \"gzip\"]`.\n- **gRPC:** the zstd codec is registered for all gRPC servers and can't be turned off in the config. Put a proxy or load balancer in front that rejects or strips requests with `grpc-encoding: zstd` (and `Content-Encoding: zstd` for HTTP) before they reach the collector.\n- Restrict network access to receiver endpoints to trusted clients, for example by binding to localhost or a private interface, or by using network policies.\n- Don't rely on `memory_limiter`. It runs in the pipeline, after decompression, so it can't prevent this allocation.\n- Don't rely on receiver `auth` for gRPC. It runs after the allocation. For HTTP, authentication does block unauthenticated senders.\n\n## Credits\n\nReported by ccyclonic. PoC and analysis for the authenticated-receiver case by yonatan-tenzai.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/collector/config/confighttp",
+        "purl": "pkg:golang/go.opentelemetry.io/collector/config/confighttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.81.0"
+            },
+            {
+              "fixed": "1.71.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-vf52-ppm4-c35w/GHSA-vf52-ppm4-c35w.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/collector/config/configgrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/collector/config/configgrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.71.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-vf52-ppm4-c35w/GHSA-vf52-ppm4-c35w.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector/security/advisories/GHSA-vf52-ppm4-c35w"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector/issues/16280"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector/pull/16281"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector/commit/2583302d78e19c4cf7fda45b664ea55cdf39a735"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-collector/releases/tag/v0.165.0"
+    }
+  ]
+}
