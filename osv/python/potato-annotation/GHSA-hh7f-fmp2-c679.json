@@ -1,0 +1,90 @@
+{
+  "id": "GHSA-hh7f-fmp2-c679",
+  "modified": "2026-12-05T18:48:25.193936128Z",
+  "published": "2026-12-04T21:51:09Z",
+  "aliases": [
+    "CVE-2026-141557"
+  ],
+  "summary": "Potato: SSRF protection in /api/web_agent/proxy can be bypassed with a redirect or a backslash in the URL",
+  "details": "### Summary\n\nWhen a task config uses the `web_agent_trace` or `web_agent_recorder` display type, Potato registers a web proxy at `/api/web_agent/proxy/\u003curl\u003e` for logged-in annotators. The proxy is meant to refuse private and loopback addresses, and it does return 403 for `http://127.0.0.1:8080/`. Two kinds of input get past that check, and the proxy returns the internal response to the caller:\n\n1. A public URL that answers with a redirect to an internal address. The hostname is checked once and `requests` follows the redirect.\n2. A URL like `http://127.0.0.1:8080\\@x.invalid/../latest/meta-data/iam`. The check resolves `x.invalid`, the lookup fails, and the check allows it. `requests` then connects to `127.0.0.1:8080` and requests `/latest/meta-data/iam`.\n\nGHSA-9394 fixed `/api/audio/proxy` by moving it to `server_utils/url_guard.fetch`, but the web proxy still uses its own validator. The `url_guard.py` module docstring already notes that this validator allows names it cannot resolve and does not check redirects.\n\n### Details\n\nCode references are to 2.14.0. `potato/web_proxy.py` on master has the same git blob (53d0c48) as the 2.14.0 tag.\n\n- The blueprint is registered when a config has an `instance_display` field of type `web_agent_trace` or `web_agent_recorder` (`flask_server.py:5916-5933`). The example `examples/agent-traces/web-agent-review/config.yaml` does this.\n- `proxy()` requires a logged-in session or a proxy token (`web_proxy.py:134-136`). `user_config.allow_all_users` defaults to true, so while open enrolment stays on and local registration is allowed (it is refused in SSO-only setups), anyone who can reach the site can register an annotator account with `POST /register`.\n- `_validate_url` (`web_proxy.py:106-122`) takes `urlparse(url).hostname` and passes it to `_is_private_ip` (`:80-103`). That function calls `getaddrinfo` once and returns \"not private\" on `socket.gaierror` (`:99-101`).\n- The fetch is `requests.get(target_url, ..., allow_redirects=True)` (`:177-183`). The body is returned for every content type (`:189-203`).\n\nRedirect: only the first URL is checked. A 302 from an allowed host to `http://127.0.0.1:...` or `http://169.254.169.254/...` is followed without another check.\n\nBackslash: `urllib.parse.urlparse` ends the authority only at `/`, `?` or `#`, so for `http://127.0.0.1:8080\\@x.invalid/...` the hostname it reports is `x.invalid`. That name does not resolve, so the check passes. urllib3, which `requests` uses, ends the authority at the backslash, so the connection goes to `127.0.0.1:8080`. urllib3 also removes dot segments, so `\\@x.invalid/../latest/meta-data/iam` becomes the path `/latest/meta-data/iam`. No attacker server is needed for this variant.\n\n`/api/web_agent/check_frameable` uses the same validator with `requests.head(..., allow_redirects=True)` (`:233-274`). It returns no body, and I have not tested it.\n\n### PoC\n\nTested on potato-annotation 2.14.0 and 2.4.0, each installed with pip from PyPI into a clean venv (Python 3.12.16, requests 2.34.2, urllib3 2.8.0). Each run used a fresh container with no network. The internal target is a small HTTP server bound to `127.0.0.1:8080` on the potato host. The potato server runs a copy of `examples/agent-traces/web-agent-review/config.yaml` (which sets `allow_all_users: true`).\n\n```\nanonymous, no session: direct internal                     -\u003e HTTP 302  (redirect to /login)\nself-registered annotator 'mallory_nodns_1795794814': HTTP 200, session cookie set: True\nannotator: direct http://127.0.0.1:8080/ (control)         -\u003e HTTP 403  ...Requests to private/internal addresses are not allowed.\nannotator: http://127.0.0.1:8080\\@x.invalid/...            -\u003e HTTP 200  INTERNAL-ONLY-SECRET token=s3cr3t-6f1c path=/%5C@x.invalid/latest/meta-data/\nannotator: http://127.0.0.1:8080\\@x.invalid/../latest/...  -\u003e HTTP 200  INTERNAL-ONLY-SECRET token=s3cr3t-6f1c path=/latest/meta-data/iam\n```\n\nRequests sent (the backslash is sent as `%5C`, the `..` as `%2E%2E`):\n\n```\nPOST /register                          email=mallory\u0026pass=...\nGET  /api/web_agent/proxy/http://127.0.0.1:8080%5C@x.invalid/%2E%2E/latest/meta-data/iam\n```\n\nFor the redirect variant the container has no public addresses, so the test launcher makes the single name `attacker.test` resolve to a public IP and routes that IP to a local server that returns `302 Location: http://127.0.0.1:8080/latest/meta-data/`. Potato's code is not modified; the redirect is followed by `requests` inside the unmodified proxy:\n\n```\nannotator: direct http://127.0.0.1:8080/ (control)         -\u003e HTTP 403  ...\n[attacker.test] got /r -\u003e 302 http://127.0.0.1:8080/latest/meta-data/\nannotator: http://attacker.test/r (302 to internal)        -\u003e HTTP 200  INTERNAL-ONLY-SECRET token=s3cr3t-6f1c path=/latest/meta-data/\n```\n\nBoth variants give the same result on 2.4.0. 2.3.0 does not contain `web_proxy.py`; releases between 2.4.0 and 2.14.0 were not run, but the validator and `allow_redirects=True` are the same in the tags I read (v2.4.0, v2.13.1, v2.14.0). The driver and launcher scripts are available on request.\n\n### Impact\n\nOn a deployment that enables the web agent display types, any annotator account can make the Potato server send GET requests to loopback and internal addresses and read the responses. With open enrolment, that means anyone who can reach the site. What this exposes depends on what the server can reach, for example local admin interfaces or internal HTTP APIs, and on a cloud host possibly the instance metadata service. I only read a test service, so the score uses C:L. If a reachable internal service returns credentials or other sensitive data, C:H (6.5) would fit better.\n\n### Suggested fix\n\nOne option is to fetch through `potato.server_utils.url_guard.fetch` in `proxy()`. Per its docstring and the code in `fetch()`, `url_guard` fails closed on unresolvable names, connects to the address it validated, and checks every redirect hop. It rebuilds the URL from the validated address, which should also cover the backslash case. `check_frameable()` needs the same per-hop handling; `fetch()` issues GET, so keeping a HEAD request there needs a small addition, and calling only `url_guard.validate_url` would leave `allow_redirects=True` in place. A regression test could assert that `http://127.0.0.1:\u003cport\u003e\\@x.invalid/` and a redirect to `127.0.0.1` are rejected and that the internal listener receives no request.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "potato-annotation",
+        "purl": "pkg:pypi/potato-annotation"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "2.4.0"
+            },
+            {
+              "fixed": "2.14.1"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "2.10.0",
+        "2.10.1",
+        "2.10.2",
+        "2.10.3",
+        "2.11.0",
+        "2.11.1",
+        "2.12.0",
+        "2.12.1",
+        "2.12.2",
+        "2.12.3",
+        "2.13.0",
+        "2.13.1",
+        "2.14.0",
+        "2.4.0",
+        "2.4.1",
+        "2.4.3",
+        "2.4.4",
+        "2.4.5",
+        "2.5.0",
+        "2.6.0",
+        "2.6.2",
+        "2.7.0",
+        "2.7.1",
+        "2.8.0",
+        "2.8.1",
+        "2.8.2",
+        "2.9.0",
+        "2.9.1",
+        "2.9.3",
+        "2.9.4"
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 2.14.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-hh7f-fmp2-c679/GHSA-hh7f-fmp2-c679.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/davidjurgens/potato/security/advisories/GHSA-hh7f-fmp2-c679"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-141557"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/davidjurgens/potato/commit/4e6f4d8c4a2160cdea6cafe0c0ec58badc4ce18d"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/davidjurgens/potato"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/davidjurgens/potato/releases/tag/v2.14.1"
+    }
+  ]
+}
