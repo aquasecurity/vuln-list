@@ -1,0 +1,62 @@
+{
+  "id": "GHSA-hcvx-6gpv-2x44",
+  "modified": "2026-12-08T17:29:23.368974988Z",
+  "published": "2026-12-08T17:15:57Z",
+  "aliases": [
+    "CVE-2026-115761"
+  ],
+  "summary": "Terragrunt: Provider-cache server /downloads route bypasses bearer-token auth and injects registry credentials into attacker-directed requests (confused deputy / SSRF)",
+  "details": "### Summary\n\nTerragrunt's provider cache server runs a local HTTP server so that OpenTofu/Terraform can fetch providers through a shared on-disk cache. Its provider registry API routes are gated by a per-run bearer token, but in affected versions the provider download route, `GET /downloads/\u003cremote_host\u003e/\u003cremote_path\u003e`, was registered as a guessable unauthenticated URI. The route builds `https://\u003cremote_host\u003e/\u003cremote_path\u003e` from caller-supplied values and proxies it through a reverse proxy that attaches the operator's OpenTofu/Terraform registry credentials for the target host and streams the response back. Any process able to reach the server's port could therefore make authenticated requests as the operator against a registry the operator holds credentials for (a confused-deputy attack), and use the server as an open outbound-HTTPS proxy (server-side request forgery).\n\n### Impact\n\nThis affected users who ran Terragrunt with the provider cache server enabled on a host they shared with other local users or processes they did not fully trust, such as a multi-user workstation or a shared CI runner.\n\nThe provider cache server is off by default and starts only when `--provider-cache` / `TG_PROVIDER_CACHE` is set. When enabled it binds to `localhost` on an auto-assigned port and lives only for the duration of a single run, so the adversary is another local user or process on the same host during that window, not a remote attacker. That caller could reach the unauthenticated `/downloads` route and, for any registry host the operator had a credential configured for (via a `TF_TOKEN_\u003chost\u003e` environment variable or a `credentials` block in the CLI config), cause the server to attach that credential to an outbound request and return the response body.\n\nNo credential material was disclosed by this route. The caller could spend a credential the operator already held for the host it named, but never obtained the credential itself, and no access outlived the run. An attacker running as the operator gained nothing here, since they could already read the operator's credentials directly. What the route crossed was the narrower boundary between separate local users: a `TF_TOKEN_\u003chost\u003e` credential reaches the OpenTofu/Terraform child process through an environment variable and is never written to disk, so a separate local user or a sibling container could not read it from the filesystem. They could, however, reach the loopback port.\n\nThe confused-deputy half required a registry credential to be configured at all, which in practice means a private or self-hosted registry, an HCP Terraform or Terraform Enterprise token, or an artifact manager fronting the registry API. A run against the public registries with no token configured had no credential for the server to attach. What remained for those runs was the outbound proxy, and on the default `localhost` bind that gave a local caller no network reach it did not already have from the same host.\n\nExposure is higher when the bind address is changed. The bind hostname is user-settable via `--provider-cache-hostname` / `TG_PROVIDER_CACHE_HOSTNAME` with no loopback restriction, so binding to a non-loopback address such as `0.0.0.0` (realistic when sibling CI containers share a single cache server) exposes the `/downloads` route to the network rather than to local callers only.\n\n### Affected Versions\n\n- Terragrunt `\u003c= v1.1.1`, and only when the provider cache server is enabled.\n\n### Patches\n\nThis vulnerability has been resolved in Terragrunt version `v1.1.2`.\n\nAll users are strongly advised to upgrade.\n\n### Workarounds\n\nIf you cannot upgrade immediately, any of the following reduces or removes exposure:\n\n- Keep the provider cache server on its default `localhost` bind. Do not set `--provider-cache-hostname` / `TG_PROVIDER_CACHE_HOSTNAME` to a non-loopback address unless the network exposure is fully understood and controlled.\n- Avoid running the provider cache server on hosts shared with untrusted local users or processes, including CI runners where untrusted jobs or sibling containers share the loopback interface or the cache port.\n- Runs that do not need a registry credential are not exposed to the credential-injection path, since there is no operator credential for the server to attach on the caller's behalf.\n\nAs a general practice, treat the host running Terragrunt as part of your trust boundary. The provider cache server trusts callers that can reach its port, so run Terragrunt only in environments where you trust the other local users and processes that share that host.\n\n### Technical Details\n\nThe cache server wires a bearer-token authentication middleware onto its provider registry API group (`/v1/providers/...`), so OpenTofu/Terraform must present the per-run token to list versions or request a platform. The service-discovery endpoint (`/.well-known/terraform.json`) and the provider download route (`/downloads/...`) were registered on the root router without that middleware. Discovery is unauthenticated by design and remains so: it returns only the server's own endpoint paths, and it does not advertise the download route.\n\nThe download route was left open because of how download URLs reach the client. When the client requests a provider platform, the cache server proxies the registry response and rewrites the returned `download_url`, `shasums_url`, and `shasums_signature_url` fields to point back at itself, in the form `http://\u003ccache-host\u003e/downloads/\u003creal_host\u003e/\u003creal_path\u003e`. The client then fetches those URLs. Because the rewritten host is the cache server itself rather than the registry, the client holds no credential for it and sends no `Authorization` header. Gating the route with the same bearer-token middleware would therefore have rejected the client's own legitimate download requests. The route was therefore treated as an internal, server-controlled endpoint.\n\nThe flaw is that the route was not, in fact, internal: `remote_host` and `remote_path` are fully caller-controlled, and the reverse proxy independently performs credential injection. For each outbound request it looks up credentials for the request's host and, if one exists, attaches it before forwarding and streaming the response back to the caller. An unauthenticated local caller could thus point the route at any registry the operator held a credential for and receive the authenticated response, or point it at an arbitrary host to use the server as an outbound HTTPS proxy.\n\nTerragrunt `v1.1.2` closes the route without breaking legitimate downloads by making the download URL itself the capability. The server generates a random path segment at startup and mounts the download route beneath it, so the route becomes `/downloads/\u003csecret\u003e/\u003cremote_host\u003e/\u003cremote_path\u003e`. The server folds that segment into the URLs it mints and hands to the client, so the client's own downloads continue to work, while a request that omits the segment does not match the route and receives a 404, reaching neither the reverse proxy nor its credential injection.\n\nThe segment is generated independently of the per-run cache server token rather than derived from it, so a download URL that surfaces in a log or a debug trace reveals nothing about the token guarding the provider API. For the same reason the server scrubs the segment from its own request logs, which record failed requests at error level and would otherwise carry a working download URL into bug reports.\n\n## Credit\n\nTerragrunt would like to thank Abdur Rahman Shahzad ([@abdurrahmanshahzad](https://github.com/abdurrahmanshahzad)) for discovering and responsibly disclosing this vulnerability.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "github.com/gruntwork-io/terragrunt",
+        "purl": "pkg:golang/github.com/gruntwork-io/terragrunt"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.1.2"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 1.1.1",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-hcvx-6gpv-2x44/GHSA-hcvx-6gpv-2x44.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/gruntwork-io/terragrunt/security/advisories/GHSA-hcvx-6gpv-2x44"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-115761"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/gruntwork-io/terragrunt/pull/6547"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/gruntwork-io/terragrunt/commit/6ce29a980397e9477df3ecbf23b89b171f8b52d9"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/gruntwork-io/terragrunt"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/gruntwork-io/terragrunt/releases/tag/v1.1.2"
+    }
+  ]
+}
