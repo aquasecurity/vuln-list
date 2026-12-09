@@ -1,0 +1,244 @@
+{
+  "id": "GHSA-cx9c-3cc5-gg94",
+  "modified": "2026-12-09T01:00:36.928136257Z",
+  "published": "2026-12-09T00:41:22Z",
+  "summary": "django-cms privilege escalation via global page permissions",
+  "details": "## Summary\n\nOn installations running with `CMS_PERMISSION = True`, a non-superuser delegate whose\nonly elevated right is `can_change_permissions` can use the *Page global permissions*\nadmin to grant themselves — or any other account — page rights they do not hold,\nincluding `can_publish`, `can_delete`, `can_change_advanced_settings` and\n`can_move_page`, site-wide.\n\nThis breaks the invariant documented in `docs/explanation/permissions.rst`, that\ndelegated administrators \"cannot hand out rights they do not have.\"\n\n## Details\n\ndjango CMS restricts per-page permission grants: `PagePermissionInlineAdmin.get_formset()`\nexcludes each `can_*` flag the acting user does not themselves hold.\n\n`GlobalPagePermissionAdmin`, which manages the site-wide equivalent, had no such\nrestriction. It defined only `has_add_permission` / `has_change_permission` /\n`has_delete_permission`, which gate *access to the changelist* but not *which flags may\nbe set*. `GlobalPagePermissionAdminForm` exposed all eight `can_*` flags through a bare\n`Meta.fields` list, with no `__init__`, no `clean()` and no queryset limiting.\n\n`BasePermissionAdminForm.__init__` forces to `False` only the permission fields **absent**\nfrom `base_fields`. That is an effective defence for the inline, where `get_formset()`\nactually removes fields — but on the global form every flag is present, so the loop was a\nno-op and nothing was constrained.\n\nReaching the admin requires `permissions._has_global_permission(user, site, 'change')`,\nwhich needs only:\n\n1. the Django model permission `cms.change_globalpagepermission`, and\n2. with `CMS_PERMISSION = True`, an existing `GlobalPagePermission` for the user carrying\n   `can_change_permissions = True`.\n\n**Superuser is not required.** This is precisely the \"delegated permission manager\" role\nthe permission system is designed to support, which is what makes the escalation\nmeaningful rather than theoretical.\n\nAffected code (paths as of 5.1.2):\n\n- `cms/admin/forms.py` — `GlobalPagePermissionAdminForm.Meta.fields`, all flags exposed\n- `cms/admin/forms.py` — `BasePermissionAdminForm.__init__`, only nullifies absent fields\n- `cms/admin/permissionadmin.py` — `GlobalPagePermissionAdmin`, no restricting hook\n- `cms/utils/permissions.py` — `_has_global_permission`, the access gate\n\n## Proof of concept\n\nSetup: `CMS_PERMISSION = True`. Delegate is non-superuser staff holding the Django model\npermissions `cms.add_globalpagepermission` and `cms.change_globalpagepermission`, plus the\nusual page model permissions a content manager carries (`cms.change_page`,\n`cms.publish_page`, `cms.change_page_advanced_settings`, `cms.move_page`,\n`cms.delete_page`). Their single `GlobalPagePermission` row has `can_change = True` and\n`can_change_permissions = True`, every other flag `False`.\n\nBaseline: `user_can_publish_page()` and `user_can_change_page_advanced_settings()` return\n`False` for the delegate on any page.\n\n```\nPOST /admin/cms/globalpagepermission/add/\nuser=\u003cself\u003e\u0026sites=\u003csite\u003e\u0026can_add=on\u0026can_change=on\u0026can_delete=on\u0026can_publish=on\n\u0026can_change_advanced_settings=on\u0026can_change_permissions=on\u0026can_move_page=on\u0026can_view=on\n```\n\nResult: HTTP 302, and a new `GlobalPagePermission` is stored for the delegate with\n`can_delete = can_publish = can_change_advanced_settings = can_move_page = True`.\n`user_can_publish_page()`, `user_can_change_page_advanced_settings()` and\n`user_can_move_page()` then all return `True`.\n\n\u003e **Note on the two permission layers.** The page-permission checks are wrapped in\n\u003e `@auth_permission_required(...)`, so they also require the corresponding Django *model*\n\u003e permissions. With only the two `globalpagepermission` model perms, the escalated row is\n\u003e still written but the effective checks stay `False`. The transition to `True` requires\n\u003e the delegate to also hold the page model permissions — which any staff content manager\n\u003e normally does. The stored-privilege escalation happens either way.\n\n## Impact\n\nA partially-trusted delegate escalates to full page-management rights across the site —\npublish, delete, advanced settings, move — none of which they were granted, and can\nconfer the same on any other account. Combined with `can_change_permissions` this is a\nself-service privilege escalation inside the delegated-permission model.\n\nBecause `GlobalPagePermission` rows carry no audit fields, an escalated grant is\nindistinguishable from a legitimate one on inspection alone. See *Detection* below.\n\n## Patches\n\n\u003c!-- FILL IN before publishing: patched versions per supported branch. --\u003e\n\nThe fix restricts grantable flags in three layers:\n\n1. **`cms/utils/permissions.py` — `get_grantable_global_permissions(user, site_ids=None)`**\n   Single source of truth for what a user may hand out, with site-aware semantics:\n   `None` → the union of flags held on any site; `[]` → an empty `sites` means *every*\n   site and so requires an equally unrestricted grant; a list of ids → the intersection\n   across those sites, so a flag held on one site cannot be used to grant it on another.\n   Superusers and `CMS_PERMISSION = False` short-circuit to everything.\n2. **`GlobalPagePermissionAdmin.get_exclude()`** drops every `can_*` flag the acting user\n   does not hold, mirroring `PagePermissionInlineAdmin.get_formset()`. Excluding the field\n   keeps it out of the rendered form *and* out of a crafted POST.\n3. **`GlobalPagePermissionAdminForm.clean()`** enforces the invariant server-side on save,\n   catching the narrower cross-site case (holds `can_publish` on site A, grants it for\n   A + B).\n\nEditing an existing row does not silently revoke flags the manager may not grant: a flag\nyou may not grant is one you may not remove.\n\n## Workarounds\n\nFor installations that cannot upgrade immediately, the precise minimal mitigation is to\n**revoke the Django model permissions `cms.add_globalpagepermission` and\n`cms.change_globalpagepermission` from every non-superuser account and group**:\n\n```python\nfrom django.contrib.auth.models import Group, Permission\nfrom django.contrib.auth import get_user_model\n\nperms = Permission.objects.filter(\n    content_type__app_label=\"cms\",\n    codename__in=[\"add_globalpagepermission\", \"change_globalpagepermission\"],\n)\nfor user in get_user_model().objects.filter(is_superuser=False):\n    user.user_permissions.remove(*perms)\nfor group in Group.objects.all():\n    group.permissions.remove(*perms)\n```\n\nDelegates retain per-page permission management through the page-permission inline, which\nrestricts flags correctly. Only site-wide grants become superuser-only.\n\nSetting `CMS_PERMISSION = False` also closes the path, but disables the permission system\nwholesale and is not a like-for-like substitute.\n\n## Detection\n\n`GlobalPagePermission` has no `created_by` or timestamp fields, so review every row and\nconfirm each grant is intended:\n\n```python\nfrom cms.models import GlobalPagePermission\n\nfor perm in GlobalPagePermission.objects.all():\n    flags = [f for f in perm.get_all_permissions() if getattr(perm, f)]\n    print(perm.pk, perm.audience, list(perm.sites.values_list(\"domain\", flat=True)), flags)\n```\n\nDjango's admin log does record who created or changed each row, and is the stronger\nsignal — any entry here by a non-superuser is worth investigating:\n\n```python\nfrom django.contrib.admin.models import LogEntry\nfrom django.contrib.contenttypes.models import ContentType\nfrom cms.models import GlobalPagePermission\n\nct = ContentType.objects.get_for_model(GlobalPagePermission)\nfor e in LogEntry.objects.filter(content_type=ct).select_related(\"user\"):\n    print(e.action_time, e.user, e.get_action_flag_display(), e.object_repr, e.change_message)\n```\n\nWhen reading the output, keep in mind that `can_add`, `can_change`, `can_delete`,\n`can_publish` and `can_move_page` all default to `True` on the model, so rows created\nprogrammatically (rather than through the admin) routinely carry more flags than the\ncalling code passed. A broad flag set is therefore not on its own evidence of abuse;\ncorrelate with the admin log below.\n\nNote that admin log entries are prunable and absence of evidence is not evidence of\nabsence.\n\n## Affected versions\n\nVerified present and unchanged in 3.11, 4.1, 5.0.11, 5.1.2 and current `main`:\n`GlobalPagePermissionAdminForm` is a bare `Meta.fields` list in every one, and\n`GlobalPagePermissionAdmin` defines no restricting hook in any of them. Only installations\nrunning `CMS_PERMISSION = True` are affected.\n\n## Credit\n\nReported by Fatih Şeker (`@fatihsugar`), who provided a complete, accurate analysis and a\nworking end-to-end proof of concept.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "django-cms",
+        "purl": "pkg:pypi/django-cms"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "5.0.12"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "2.0.1",
+        "2.0.2",
+        "2.1.1",
+        "2.1.2",
+        "2.1.3",
+        "2.1.4",
+        "2.1.5",
+        "2.2",
+        "2.2.1",
+        "2.3.1",
+        "2.3.2",
+        "2.3.3",
+        "2.3.4",
+        "2.3.5",
+        "2.3.6",
+        "2.3.7",
+        "2.3.8",
+        "2.4.0",
+        "2.4.1",
+        "2.4.2",
+        "2.4.3",
+        "3.0",
+        "3.0.1",
+        "3.0.10",
+        "3.0.11",
+        "3.0.12",
+        "3.0.13",
+        "3.0.14",
+        "3.0.15",
+        "3.0.16",
+        "3.0.17",
+        "3.0.18",
+        "3.0.2",
+        "3.0.3",
+        "3.0.4",
+        "3.0.5",
+        "3.0.6",
+        "3.0.7",
+        "3.0.8",
+        "3.0.9",
+        "3.1.0",
+        "3.1.0.b1",
+        "3.1.0rc1",
+        "3.1.0rc2",
+        "3.1.1",
+        "3.1.2",
+        "3.1.3",
+        "3.1.4",
+        "3.1.5",
+        "3.1.6",
+        "3.1.7",
+        "3.10.0",
+        "3.10.0rc1",
+        "3.10.0rc2",
+        "3.10.1",
+        "3.10.1rc1",
+        "3.11.0",
+        "3.11.1",
+        "3.11.10",
+        "3.11.11",
+        "3.11.1rc1",
+        "3.11.2",
+        "3.11.3",
+        "3.11.4",
+        "3.11.5",
+        "3.11.6",
+        "3.11.7",
+        "3.11.8",
+        "3.11.9",
+        "3.2.0",
+        "3.2.1",
+        "3.2.2",
+        "3.2.3",
+        "3.2.4",
+        "3.2.5",
+        "3.3.0",
+        "3.3.0rc2",
+        "3.3.0rc3",
+        "3.3.0rc4",
+        "3.3.1",
+        "3.3.2",
+        "3.3.3",
+        "3.3.4",
+        "3.4.0",
+        "3.4.1",
+        "3.4.2",
+        "3.4.3",
+        "3.4.4",
+        "3.4.5",
+        "3.4.6",
+        "3.4.7",
+        "3.5.0",
+        "3.5.1",
+        "3.5.2",
+        "3.5.3",
+        "3.5.4",
+        "3.6.0",
+        "3.6.0rc1",
+        "3.6.0rc3",
+        "3.6.1",
+        "3.7.0",
+        "3.7.0rc1",
+        "3.7.0rc2",
+        "3.7.1",
+        "3.7.2",
+        "3.7.3",
+        "3.7.4",
+        "3.8.0",
+        "3.8.0rc1",
+        "3.8.1",
+        "3.8.2",
+        "3.9.0",
+        "3.9.0rc1",
+        "3.9.0rc2",
+        "3.9.0rc3",
+        "4.1.0",
+        "4.1.0rc1",
+        "4.1.0rc2",
+        "4.1.0rc3",
+        "4.1.0rc4",
+        "4.1.0rc5",
+        "4.1.1",
+        "4.1.10",
+        "4.1.11",
+        "4.1.2",
+        "4.1.3",
+        "4.1.4",
+        "4.1.5",
+        "4.1.6",
+        "4.1.7",
+        "4.1.9",
+        "5.0.0",
+        "5.0.0a1",
+        "5.0.1",
+        "5.0.10",
+        "5.0.11",
+        "5.0.2",
+        "5.0.3",
+        "5.0.4",
+        "5.0.5",
+        "5.0.6",
+        "5.0.7",
+        "5.0.8",
+        "5.0.9"
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-cx9c-3cc5-gg94/GHSA-cx9c-3cc5-gg94.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "django-cms",
+        "purl": "pkg:pypi/django-cms"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "5.1.0"
+            },
+            {
+              "fixed": "5.1.3"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "5.1.0",
+        "5.1.1",
+        "5.1.2"
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-cx9c-3cc5-gg94/GHSA-cx9c-3cc5-gg94.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/security/advisories/GHSA-cx9c-3cc5-gg94"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/pull/8874"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/pull/8877"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/pull/8878"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/commit/2309c59408239bb078ecd8ecf6786ee5eb245019"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/commit/560c2dac6be72979a9c58085576b5a1c03271faa"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/django-cms/django-cms"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/releases/tag/5.0.12"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/releases/tag/5.1.3"
+    }
+  ]
+}
