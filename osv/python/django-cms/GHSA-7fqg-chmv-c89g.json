@@ -1,0 +1,105 @@
+{
+  "id": "GHSA-7fqg-chmv-c89g",
+  "modified": "2026-12-08T23:45:09.492026897Z",
+  "published": "2026-12-08T23:39:59Z",
+  "summary": "django CMS page creation can disclose cross-site or restricted page-type content",
+  "details": "## Summary\n\nWith `CMS_PERMISSION=True`, the *Page type* field of the add-page form accepts any page type in the database, on any site, including ones the requesting user is not allowed to view. The chosen page type's placeholders, plugins and extensions are copied into the new page, and the copy is created without the view restrictions that protected the source. An authenticated delegated CMS editor who may add a page anywhere can therefore read the content of a page type belonging to another site or to a restricted branch.\n\nThis is the add-page counterpart of GHSA-6x92-6vx4-5fwr, which added the source read check to the *Duplicate* path only.\n\n## Details\n\n`AddPageForm.source` is declared as `forms.ModelChoiceField(queryset=Page.objects.filter(is_page_type=True))`. The queryset spans every site and applies no permission filter.\n\n`AddPageForm.__init__` narrows `source_field.choices` to the page types below the current site's page-type root, but a `ModelChoiceField` validates its value against the *queryset*, not against the choices. When fewer than two choices exist the widget is additionally swapped for a `HiddenInput`, which does not restrict the value either. `source` is therefore a client-controlled field whose accepted values are every `is_page_type=True` row in the database.\n\n`AddPageForm` has `clean_parent_page` and `clean_cms_page` but no `clean_source`. `PageContentAdmin.has_add_permission` only establishes that the user may create *a* page under the parent taken from the query string; nothing establishes that the user may read `source`.\n\n`AddPageForm.save` then calls `from_source(source)`, which invokes `Page.copy(..., permissions=False)`, followed by `extension_pool.copy_extensions` and a per-placeholder `copy_plugins` loop. Two consequences follow:\n\n1. the source's content is disclosed to the requesting user in a page they own; and\n2. because `permissions=False`, a view-restricted source yields an unrestricted copy, republishing that content to anyone who can reach the new page.\n\nThe sibling `DuplicatePageForm.clean_source` performs exactly the missing `user_can_view_page` check, and `DuplicatePageForm.from_source` performs exactly the missing restriction carry-over. `AddPageForm` had neither, and `CreateCMSPageForm` (the page wizard) inherits the unguarded field.\n\nA related, lower-severity consequence: the choices built in `__init__` apply no permission filter either, so the add-page dropdown discloses the *titles* of the current site's page types to any staff user who may add a page.\n\n## Impact and prerequisites\n\nThe attack requires:\n\n- `CMS_PERMISSION=True`;\n- an authenticated staff user with the model and CMS permissions needed to add a page somewhere;\n- at least one row with `is_page_type=True` in the database that is either on a different site or protected by a per-page view restriction.\n\nThe last prerequisite is the limiting one. Page types cannot be created through the interface in django CMS 4.x or 5.x: `AddPageTypeForm` is not referenced by any admin class, there is no admin URL or toolbar entry for creating one, `cms.api` offers no way to create one, and no test creates one. On a clean 4.x or 5.x installation the queryset is empty and the field is inert. Exploitation therefore requires a database that still carries page types migrated from django CMS 3.x, or created programmatically by project or third-party code.\n\nConfidentiality only. Writes are unaffected: the new page is created in a location the user is already authorized to add to.\n\n## Reproduction summary\n\n1. On site A, give a staff editor the `add_page` model permission and an add/change CMS grant on one page.\n2. Create a page type (set `is_page_type=True` on a page) either on site B or restricted by a `can_view` `PagePermission` granted to a different user, and place a distinct text marker in one of its placeholders.\n3. Confirm `user_can_view_page(editor, page_type)` is `False`, or that the page type belongs to a site the editor has no rights on.\n4. As the editor, POST to `/admin/cms/pagecontent/add/?parent_page=\u003cpage the editor may add under\u003e` with `source=\u003cpage-type id\u003e`, plus `title`, `slug` and `parent_page`.\n5. On vulnerable code the response is a 302, the new page contains the marker copied from the page type, and the new page carries no view restriction.\n\nA regular (non page-type) page submitted as `source` is correctly refused by the `is_page_type=True` queryset filter; only page types are reachable.\n\n## Fix behavior\n\n`AddPageForm` now narrows `source_field.queryset`, and not only the widget's choices, to the descendants of the current site's page-type root — so a page type on another site, and the page-type root container itself, are refused during validation rather than merely omitted from the rendered dropdown.\n\n`AddPageForm.clean_source` checks `user_can_view_page` on the submitted source and is inherited by `AddPageTypeForm`, `DuplicatePageForm` and the wizard's `CreateCMSPageForm`. The denial message is configurable per form through the new `source_permission_denied` attribute.\n\n`AddPageForm.from_source` now calls `Page.apply_view_restrictions(source.get_view_restrictions())`, so a restricted page type yields an equally restricted page. `DuplicatePageForm` previously carried its own copies of both behaviours; they are now inherited from `AddPageForm` and the subclass only overrides the message.\n\n## Workarounds\n\nInstallations with no `is_page_type=True` rows are not affected and need no action. Otherwise, until a patched release is available, delete or unrestrict the leftover page types, or remove the add-page permission from untrusted delegated editors. Hiding the field in the UI is not sufficient: `source` is accepted on POST even when its widget is hidden.\n\n## Validation and scope\n\nReproduced on `5.2.0dev1` using the project test harness without djangocms-versioning, for both the restricted same-site page type and the cross-site page type, and covered by regression tests in `cms/tests/test_copy_permissions.py`. The affected source pattern was inspected in local tags 5.1.2 and 5.0.11; those releases were not independently runtime-tested in this review.\n\nReported by @fatihsugar, who also identified the incomplete-fix relationship to GHSA-6x92-6vx4-5fwr.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "django-cms",
+        "purl": "pkg:pypi/django-cms"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "5.1.0a1"
+            },
+            {
+              "fixed": "5.1.3"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "5.1.0",
+        "5.1.0a1",
+        "5.1.1",
+        "5.1.2"
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-7fqg-chmv-c89g/GHSA-7fqg-chmv-c89g.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "django-cms",
+        "purl": "pkg:pypi/django-cms"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "5.0.0"
+            },
+            {
+              "fixed": "5.0.12"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "5.0.0",
+        "5.0.1",
+        "5.0.10",
+        "5.0.11",
+        "5.0.2",
+        "5.0.3",
+        "5.0.4",
+        "5.0.5",
+        "5.0.6",
+        "5.0.7",
+        "5.0.8",
+        "5.0.9"
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-7fqg-chmv-c89g/GHSA-7fqg-chmv-c89g.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/security/advisories/GHSA-7fqg-chmv-c89g"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/commit/39699ff18abf392222fd62c7f1acdff219ec0cb9"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/commit/d9bdb7ef883b639eb86ac6685d422e9e5ea760d9"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/commit/ebfa15e141e9b75b05614349a3d09e490c4b2981"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/django-cms/django-cms"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/releases/tag/5.0.12"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/django-cms/django-cms/releases/tag/5.1.3"
+    }
+  ]
+}
