@@ -1,0 +1,62 @@
+{
+  "id": "GHSA-55vq-g34m-xp8f",
+  "modified": "2026-12-09T22:15:04.120469774Z",
+  "published": "2026-12-09T22:06:33Z",
+  "aliases": [
+    "CVE-2026-115581"
+  ],
+  "summary": "imgproxy: custom BMP loader heap buffer overflow causes remote process crash",
+  "details": "The decoder accepts arbitrary BMP bit depths for uncompressed `BI_RGB` input, routes every value greater than or equal to 24 through its 24/32-bit row generator, allocates a row buffer sized for at most four bytes per pixel, and then reads a row sized from the attacker-controlled bit depth. The inconsistent allocation and read invariants allow source-image bytes to be written beyond the native heap allocation.\n\nThere is a memory-safety defect by compiling the exact v4.0.11 loader with AddressSanitizer. At width 512, a valid 32-bpp BMP uses a 2,052-byte row buffer, reads 2,048 bytes, and completes normally. A matched 40-bpp input retains the same 2,052-byte allocation but performs a 2,560-byte write. ASan reports a 508-byte heap-buffer-overflow at the first byte after the allocation.\n\nThe terminal availability impact was reproduced using the immutable official v4.0.11 container image and its documented HTTP processing route. One request for a crafted 65535-bpp BMP caused a fatal `SIGSEGV` in `runtime.memmove`, with the stack continuing through `AsyncBuffer.ReadAt` and `vips.imgproxyReaderRead`. The entire imgproxy process exited with status 2; both `/health` and processing of a safe image became unavailable. Restarting the same container restored normal processing. No live or third-party system was tested.\n\nThe overwrite bytes and length are attacker controlled. Two bounded, non-weaponized canonical-marker experiments against the unmodified official image did not demonstrate attacker control of a crash program counter or reliable code execution, so I do not claim RCE. The confirmed impact is an unauthenticated remote process crash and complete loss of service until restart.\n\n## Vulnerability Details\n\n### Remote source-to-sink path\n\nThe exact v4.0.11 source establishes the following path:\n\n1. [`vips/bmpload.c`](https://github.com/imgproxy/imgproxy/blob/e23fa8b71ad208c1c2ab938e2249fc55241dd61d/vips/bmpload.c#L175-L245)\n   reads the 16-bit `bpp` field from the attacker-controlled DIB header and\n   derives `bytes_per_pixel` from it:\n\n   ```c\n   int bytes_per_pixel = bpp \u003e= 8 ? bpp / 8 : 1;\n   ```\n\n   Although the surrounding comment describes a restricted set of supported\n   depths, the parser rejects an invalid `planes` value but does not reject an\n   unsupported `bpp` value for `BI_RGB`.\n2. The loader implements explicit handlers for the supported 1/2/4/8-bit,\n   16-bit, and 24/32-bit cases. However, its dispatch condition sends every\n   value `bpp \u003e= 24` to the 24/32-bit generator rather than accepting only 24\n   and 32.\n3. [`vips/bmpload.c`](https://github.com/imgproxy/imgproxy/blob/e23fa8b71ad208c1c2ab938e2249fc55241dd61d/vips/bmpload.c#L650-L700)\n   allocates a row buffer using a four-byte-per-pixel ceiling:\n\n   ```c\n   int row_buffer_length = (bmp-\u003ewidth * 4) + 4;\n   bmp-\u003erow_buffer = VIPS_ARRAY(load, row_buffer_length, VipsPel);\n   ```\n4. The 24/32-bit row generator independently recalculates how much data to read\n   using the unvalidated bit depth:\n\n   ```c\n   int row_size = (bmp-\u003ebytes_per_pixel * r-\u003ewidth + 3) \u0026 (~3);\n   vips_foreign_load_read_full(bmp-\u003esource, src, row_size);\n   ```\n\n   The generator has no destination-capacity parameter and does not compare\n   `row_size` with the allocation.\n5. [`vips/vips.c`](https://github.com/imgproxy/imgproxy/blob/e23fa8b71ad208c1c2ab938e2249fc55241dd61d/vips/vips.c#L1361-L1373)\n   forwards the full requested length to `vips_source_read`. The imgproxy\n   source bridge then exposes the C destination as a Go slice of the requested\n   size in\n   [`vips/source.go`](https://github.com/imgproxy/imgproxy/blob/e23fa8b71ad208c1c2ab938e2249fc55241dd61d/vips/source.go#L53-L68):\n\n   ```go\n   buf := unsafe.Slice((*byte)(pointer), size)\n   n, err := r.Read(buf)\n   ```\n\n   Since `size` is the oversized row length rather than the actual C allocation\n   length, the Go/C boundary does not restore a bounds check. The asynchronous\n   source reader copies attacker-supplied bytes into memory beyond the row\n   buffer.\n\n## Impact\n\nThe confirmed impact is complete service loss for the affected process. The\nrequest does not merely return a decoder error or terminate a disposable child\nprocess: imgproxy itself exits. A process supervisor or orchestrator may restart\nit, but repeated requests can repeatedly force restarts, interrupt concurrent\nprocessing, and consume capacity. In a single-instance deployment, the service\nremains unavailable until it is restarted. The PoC verifies process state and\npost-trigger health rather than inferring denial of service from a connection\nreset alone.\n\n### Code-execution boundary\n\nThe primitive is stronger than a read-only out-of-bounds access: the decoder\nwrites an attacker-selected sequence and attacker-influenced length beyond a\nnative heap allocation. Whether that primitive can be converted into reliable\ncode execution is not established here.\n\nTwo bounded, non-weaponized control-flow experiments were performed against the\nunmodified official v4.0.11 image. The first used deterministic, canonical,\nunmapped marker qwords in three isolated large-overwrite cases (256, 1024, and\n65535 bpp; one malformed request per fresh container). The observed failures\nwere allocator corruption or faults in `runtime.memmove`; no crash program\ncounter or reported fault address matched an injected marker.\n\nThe final experiment used a matched 40-bpp input whose declared row length was\n2,560 bytes but whose actual pixel payload was bounded to 2,048, 2,112, 2,176,\nor 2,304 bytes. The 2,048-byte no-overflow negative control returned HTTP 500,\nleft the process running, and allowed a subsequent safe request to succeed.\nThe 2,112-, 2,176-, and 2,304-byte cases represented 60, 124, and 252 logical\nout-of-bounds bytes; each caused a remote disconnect, SIGSEGV, and whole-process\nexit with status 2. None of the crash program counters matched an injected\ncanonical marker, and no marker-derived data-pointer influence was reproduced.\n\nShellcode or ROP were not used nor was container escape attempted. These\nresults strengthen the confirmed process-crash impact but do not demonstrate\ncontrol-flow influence or reliable code execution. Consequently, RCE is not\nclaimed and the report and proposed score use only the confirmed availability\nconsequence. A concise record of both experiments is included as\n`poc/rce-boundary-results.txt`; these exploratory experiments are separate from\nthe disclosure PoC executed by `poc/run.sh`.\n\n## Proof of Concept\n\nThe attached `poc/` directory is self-contained except for downloading pinned\nimages and the exact source archive. It uses only relative host paths and a\ndisposable Docker network.\n\n### Attachment\n[imgproxy-bmp-bpp-heap-buffer-overflow-disclosure.zip](https://github.com/user-attachments/files/30301689/imgproxy-bmp-bpp-heap-buffer-overflow-disclosure.zip)\n\n### Run\n\nFrom the attached `poc` directory:\n\n```bash\nbash run.sh |\u0026 tee observed-output.txt\n```\n\nThe script performs these checks in order:\n\n1. Generate matched one-row BMP fixtures with runtime-random pixel bytes.\n2. Fetch and SHA-256 verify the exact v4.0.11 source archive and\n   `vips/bmpload.c`, then compile the custom loader with ASan and UBSan against\n   the pinned release build-base image.\n3. Decode a valid 32-bpp control and require clean completion.\n4. Decode the matched 40-bpp input and require the exact ASan heap-overflow\n   evidence: a 2,560-byte write after a 2,052-byte region.\n5. Start the immutable official v4.0.11 image and prove safe processing works.\n6. Send exactly one HTTP request for the 65535-bpp fixture.\n7. Require a fatal signal, nonzero process exit, unavailable health and safe\n   processing, and the expected source-bridge stack.\n8. Restart the same container and require successful safe processing.\n9. Print `VULNERABILITY_REPRODUCED=true` only if all controls and impact checks\n   pass.\n\nThe successful run produced the following decisive evidence:\n\n```text\nDRIVER_BPP=32\nDRIVER_ROW_BUFFER_BYTES=2052\nDRIVER_ROW_READ_BYTES=2048\nDRIVER_EXPECTED_OVERFLOW_BYTES=0\nDRIVER_COMPLETED=true\n\nDRIVER_BPP=40\nDRIVER_ROW_BUFFER_BYTES=2052\nDRIVER_ROW_READ_BYTES=2560\nDRIVER_EXPECTED_OVERFLOW_BYTES=508\nERROR: AddressSanitizer: heap-buffer-overflow\nWRITE of size 2560\n... is located 0 bytes to the right of 2052-byte region\n\nREMOTE_CRASH_REQUEST_COUNT=1\nOFFICIAL_PROCESS_STATE_AFTER_REQUEST=exited\nOFFICIAL_PROCESS_EXIT_CODE=2\nCRASH_SIGSEGV_LOGGED=true\nCRASH_RUNTIME_MEMMOVE_STACK=true\nCRASH_ASYNCBUFFER_STACK=true\nCRASH_IMGPROXY_READER_STACK=true\nPOST_CRASH_HEALTH_UNAVAILABLE=true\nPOST_CRASH_SAFE_UNAVAILABLE=true\nRESTART_RECOVERY_CONFIRMED=true\nREMOTE_PROCESS_CRASH_REPRODUCED=true\nVULNERABILITY_REPRODUCED=true\n```\n\n`poc/representative-output.txt` contains a longer representative excerpt. Full\nrun-specific logs are retained under `poc/shared/` until cleanup or the next\nrun. The exit trap removes containers, networks, and volumes even when a check\nfails.\n\n## Remediation\n\nThe parser should apply an exact allowlist immediately after reading the DIB\nheader and before calculating `bytes_per_pixel`, selecting a generator, or\nreading pixel data. Based on the handlers present in v4.0.11, the supported set\nis `{1, 2, 4, 8, 16, 24, 32}`. All other values should produce a controlled\nloader error, including for `BI_RGB`.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "github.com/imgproxy/imgproxy/v4",
+        "purl": "pkg:golang/github.com/imgproxy/imgproxy/v4"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "4.0.0"
+            },
+            {
+              "fixed": "4.0.12"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 4.0.11",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-55vq-g34m-xp8f/GHSA-55vq-g34m-xp8f.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/imgproxy/imgproxy/security/advisories/GHSA-55vq-g34m-xp8f"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-115581"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/imgproxy/imgproxy/pull/1695"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/imgproxy/imgproxy/commit/60d367c8deb20aa514afeb8f7b21cef7e53085ed"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/imgproxy/imgproxy"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/imgproxy/imgproxy/releases/tag/v4.0.12"
+    }
+  ]
+}
