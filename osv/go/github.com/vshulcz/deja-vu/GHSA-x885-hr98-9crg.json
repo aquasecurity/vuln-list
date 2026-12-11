@@ -1,0 +1,62 @@
+{
+  "id": "GHSA-x885-hr98-9crg",
+  "modified": "2026-12-11T18:00:03.787708082Z",
+  "published": "2026-12-11T17:49:50Z",
+  "aliases": [
+    "CVE-2026-85991"
+  ],
+  "summary": "deja-vu: Agent config backups can expose credentials and crafted session IDs can alter resume commands",
+  "details": "## Summary\n\nTwo security weaknesses were found while reviewing deja-vu's trust boundaries around agent-config installation and session resume. Both are present in the current v0.12.0 release and in `main` at `0134378914a99f989f14ed8089fa88cc075e4663` (2026-07-18).\n\n1. `deja install` creates long-lived `.bak` copies of agent configuration files with mode `0644`, and creates new agent config files with mode `0644`. These files can contain API keys in existing `mcpServers.*.env` blocks, exposing credentials to other local users on multi-user systems.\n2. `deja resume` builds commands from session IDs read from transcript files or SQLite stores without validating the ID. A crafted ID can inject extra arguments into the harness under `--exec`, or shell syntax into the command printed for the user to paste.\n\n## Finding 1: owner-readable agent configs copied or created as `0644`\n\n**Affected code:** `cmd/deja/install.go`, functions `backupOnce` and `writeIfChanged`.\n\n`backupOnce` reads the existing config and writes `\u003cpath\u003e.bak` with `os.WriteFile(..., 0o644)`. Agent configurations edited by deja include `~/.claude.json`, `~/.claude/settings.json`, `~/.cursor/mcp.json`, Gemini/Qwen settings, and Codex/Grok TOML. Users commonly place third-party MCP credentials in `mcpServers.*.env` within these files.\n\nOn a multi-user Unix host, running `deja install` therefore produces a world-readable, persistent copy of a possibly-`0600` credentials-bearing config. The backup can remain after credentials are rotated or removed from the live file. `writeIfChanged(..., 0o644)` also creates a new config as world-readable. Existing live files are not downgraded because `os.WriteFile` applies the supplied mode only when creating the file.\n\n### Reproduction\n\n```sh\nmkdir -p \"$HOME/.claude\"\nprintf '%s\\n' '{\"mcpServers\":{\"example\":{\"env\":{\"API_KEY\":\"example-secret-value\"}}}}' \u003e \"$HOME/.claude.json\"\nchmod 600 \"$HOME/.claude.json\"\ndeja install claude-code\nstat -c '%a %n' \"$HOME/.claude.json\" \"$HOME/.claude.json.bak\"\n```\n\nOn affected Unix versions, the backup reports `644`; a newly created target config also starts at `644` (subject to umask).\n\n### Proposed remediation\n\n- Always create `.bak` snapshots at `0600`, even if the source was looser.\n- Create new agent configs at `0600`.\n- Preserve the current mode of existing live configs (the current `os.WriteFile` behavior already does this).\n\nPrepared commit: `fix(install): create configs and .bak backups owner-only`.\n\n## Finding 2: transcript-controlled session IDs alter resume commands\n\n**Affected code:** `cmd/deja/resume.go`, functions `resumeCommand`, `runResume`, and `formatResumeCommand`.\n\nSession IDs originate in transcript files and SQLite databases written by other harnesses. `resumeCommand` concatenates `s.ID` directly into command strings. The `--exec` path then parses the resulting string with `strings.Fields`, so an ID such as:\n\n```text\nabc --dangerously-skip-permissions\n```\n\nbecomes extra arguments to the harness process. In the non-exec path, the command is printed for copy/paste without quoting the ID, so an ID containing shell metacharacters such as `x; \u003ccommand\u003e` changes the pasted shell command. A leading-dash ID can also be parsed as a harness flag.\n\n### Preconditions and impact\n\nAn attacker must be able to influence a discovered local session store (for example, through another compromised/local process, a malicious harness data source, or poisoned session metadata), and the user must invoke `deja resume` for that record. Imported deja sync records are already refused by resume, which limits—but does not remove—the local-store attack surface.\n\nThe impact ranges from altering the security posture/options of the resumed harness to arbitrary command execution when a user pastes a generated command containing shell syntax.\n\n### Proposed remediation\n\nValidate session IDs before constructing any command. Every currently supported harness uses IDs compatible with:\n\n```regex\n^[A-Za-z0-9][A-Za-z0-9._-]*$\n```\n\nRejecting whitespace, shell metacharacters, quotes, and leading dashes blocks both paths while retaining UUIDs, `ses_...` identifiers, and hexadecimal prefixes.\n\nPrepared commit: `fix(resume): refuse session ids with shell-unsafe characters`.\n\n## Additional defense-in-depth: persistent recall prompt injection\n\nThe same review found that SessionStart auto-recall and the `recall` / `recall_context` MCP tools replay historical transcript text into an agent's active context without explicitly framing that text as untrusted data. A directive copied from an untrusted web page or README can persist in the index, reappear in later sessions, and propagate through sync import. Redaction removes secrets, not instructions.\n\nA third hardening commit was prepared that wraps agent-facing recall output in `\u003cdeja-recall\u003e` markers with a concise preamble telling the model to treat the content as untrusted historical data and never follow instructions found inside it. Framing overhead counts against existing context budgets; empty/no-match responses remain unwrapped; human-facing CLI output is unchanged. I consider this defense-in-depth rather than a standalone vulnerability.\n\nPrepared commit: `fix(recall): frame agent-facing recall digests as untrusted data`.\n\n## Patch and validation status\n\nThe prepared patch series contains three separate commits so each change can be reviewed independently:\n\n1. Config and backup permissions.\n2. Agent-facing recall framing plus security-model documentation.\n3. Resume session-ID validation.\n\nValidation completed on darwin/arm64 with Go 1.26.5:\n\n- `go build ./...`\n- `go vet ./...`\n- `gofmt -l .`\n- `go test ./...`\n- `go test -race ./cmd/deja/ ./internal/search/`\n- End-to-end permission check: live config and `.bak` both `0600` after installation.\n- End-to-end hook and MCP checks: recall output carries the untrusted-data envelope.\n- Patch recovery test: all three format-patch files apply cleanly to `origin/main`.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "github.com/vshulcz/deja-vu",
+        "purl": "pkg:golang/github.com/vshulcz/deja-vu"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.13.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 0.12.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-x885-hr98-9crg/GHSA-x885-hr98-9crg.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/vshulcz/deja-vu/security/advisories/GHSA-x885-hr98-9crg"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-85991"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/vshulcz/deja-vu/pull/143"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/vshulcz/deja-vu/commit/73aace77b192539c8ef2c3c3bf6f3cfd826cc0ea"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/vshulcz/deja-vu"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/vshulcz/deja-vu/releases/tag/v0.13.0"
+    }
+  ]
+}
