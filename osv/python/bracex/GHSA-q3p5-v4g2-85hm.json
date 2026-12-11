@@ -1,0 +1,84 @@
+{
+  "id": "GHSA-q3p5-v4g2-85hm",
+  "modified": "2026-12-11T00:45:18.783650929Z",
+  "published": "2026-12-11T00:29:07Z",
+  "aliases": [
+    "CVE-2026-62981"
+  ],
+  "summary": "Bracex: Denial of Service via Omission of Empty Comma-Slot Counting",
+  "details": "### Summary\n\n`bracex` expands a brace pattern such as `a{1,2}b` into a list of strings (`['a1b', 'a2b']`). The library provides a `limit` option (default `1000`) that controls expansion, including the documented ability to disable it with `limit=0`.\n\nAn empty slot in a group (produced by `,,`, a leading `,`, or a trailing `,`) is added to the output without incrementing the counter. Inputs that are small relative to common request-size limits can therefore cause `bracex.expand` and `bracex.iexpand` to have the following effects:\n\n- Return more results than `limit` permits, with unbounded memory use,\n- Terminate the Python process with a segmentation fault that cannot be caught by exception handling.\n\nThe `limit` value does not prevent either behavior. Because empty slots are uncounted, the crash occurs at any `limit`, including the default and `limit=1`. An application that sets a strict `limit` and handles the documented exception remains affected.\n\nAll released versions up to and including 2.6 are affected. The issue appears to predate the `limit` feature (added in 2.0), and `limit` does not address it. Entry points are `bracex.expand`, `bracex.iexpand`, and the command line `python -m bracex`, which runs with `limit=0`.\n\n### Details\n\nThe library maintains an internal counter (`self.count`) and raises `ExpansionLimitException` when it exceeds `limit`. This counter is the sole mechanism bounding the work performed. Empty comma slots are added to the output without updating this counter, which both bypasses `limit` and removes the only bound on a separate, uncatchable crash.\n\n#### Empty comma slots (`limit` bypass and unbounded results)\n\nAn empty slot in a group (produced by `,,`, a leading `,`, or a trailing `,`) adds an output item without incrementing the counter. The per-group calculation in `update_count_seq` multiplies group sizes. An empty group is assigned a size of 0, reducing the group's count to 0. Consequently, empty slots are both uncounted and able to zero the count of adjacent elements:\n\nhttps://github.com/facelessuser/bracex/blob/6d109c55372f0d5086adb7cf84a951cc06391a69/bracex/__init__.py#L141-L145\n\nAs a result, a call can return more than `limit` items without raising an exception. `iexpand` does not mitigate this case since it constructs its result with `itertools.product`, which expands all combinations when the first item is requested.\n\nWith the default `limit=1000`, we have found the following inputs do not raise:\n\n```python3\nlen(bracex.expand('-v{' + ','*5000 + '}'))  # 5001\nlen(bracex.expand('{1..50}{' + ','*30 + '}'))  # 1550 (the empty group zeros the counted range of 50).\nlen(bracex.expand('x' + '{,,}'*16))  # ca. 43 million\n```\n\n#### Many comma slots (uncatchable process termination)\n\nEach slot in a group is added by wrapping the result in a new `itertools.chain`:\n\nhttps://github.com/facelessuser/bracex/blob/6d109c55372f0d5086adb7cf84a951cc06391a69/bracex/__init__.py#L294\n\nhttps://github.com/facelessuser/bracex/blob/6d109c55372f0d5086adb7cf84a951cc06391a69/bracex/__init__.py#L304\n\nhttps://github.com/facelessuser/bracex/blob/6d109c55372f0d5086adb7cf84a951cc06391a69/bracex/__init__.py#L325\n\nA large number of slots constructs a chain nested as deep as the slot count. Reading a deeply nested `itertools.chain` recurses in C past the C stack guard, terminating the process with a segmentation fault.\n\nBecause empty slots are uncounted, `limit` does not apply here. The crash occurs at any `limit`, including the default and `limit=1`. The number of commas required scales inversely with the size of the C stack available to the thread that performs the expansion:\n\n- Tested on a glibc-based Linux system where the main thread stack defaults to 8 MiB (reported by `ulimit -s` as `8192`) `bracex.expand('{' + ','*500000 + '}')` overflows it and produces a segmentation fault.\n- The threshold falls in proportion to a smaller stack. The PoC configures a 256 KiB thread stack with `threading.stack_size(256*1024)`, under which `bracex.expand('{' + ','*20000 + '}')` (~20 KB of input) is sufficient. To the best of our knowledge, this value could be even lower, e.g. with musl libc (e.g. Alpine Linux) defaulting to a 128 KiB thread stack.\n\n`{a,a,...}` with many non-empty slots also terminates the process when `limit=0` (the command-line default). A positive `limit` bounds the non-empty case but not the empty case.\n\n### PoC\n\nThe unit tests below are written in a style similar to the repo's other tests. Every test asserts the secure behavior, so each one should fail on `bracex\u003c=2.6` and pass once remediated. The tests use only the public API.\n\n```sh\npython -m venv .venv \u0026\u0026 .venv/bin/pip install \"bracex==2.6\" pytest\n.venv/bin/python -m pytest test_security.py -v\n```\n\n```python3\n# test_security.py\nimport subprocess\nimport sys\nimport textwrap\n\nimport pytest\n\nimport bracex\nfrom bracex import ExpansionLimitException\n\n\ndef test_limit_is_enforced_for_empty_slots():\n    \"\"\"\n    Empty comma slots must be counted. An input that yields 5001\n    results under limit=1000 must raise, not return silently.\n    \"\"\"\n\n    with pytest.raises(ExpansionLimitException):\n        bracex.expand(\"-v{\" + \",\" * 5000 + \"}\", limit=1000)\n\n\ndef test_empty_group_does_not_zero_a_counted_sibling():\n    \"\"\"\n    An empty group must not multiply a counted range down to zero.\n    \"\"\"\n    with pytest.raises(ExpansionLimitException):\n        bracex.expand(\"{1..50}{\" + \",\" * 30 + \"}\", limit=1000)  # 1550 \u003e 1000\n\n\ndef test_many_commas_do_not_crash_the_interpreter():\n    \"\"\"\n    A deeply nested itertools.chain must not overflow the C stack.\n    Run in a child interpreter with a 256 KiB thread stack; an uncatchable\n    crash shows up as a negative return code. limit=1 demonstrates that the\n    empty-slot count bypass defeats the limit entirely.\n    \"\"\"\n\n    code = textwrap.dedent(\n        \"\"\"\n        import threading, bracex\n        threading.stack_size(256 * 1024)\n        def run():\n            try:\n                bracex.expand('{' + ',' * 40000 + '}', limit=1)\n            except bracex.ExpansionLimitException:\n                pass\n        t = threading.Thread(target=run)\n        t.start(); t.join()\n        \"\"\"\n    )\n\n    cp = subprocess.run([sys.executable, \"-c\", code], capture_output=True, timeout=60)\n    assert cp.returncode == 0, f\"interpreter crashed: returncode={cp.returncode}\"\n```\n\nOn `bracex==2.6` (CPython 3.14.6, glibc Linux), all three tests fail: the two count tests return over-limit results in process, and `test_many_commas_do_not_crash_the_interpreter` observes `returncode=-11` (SIGSEGV) from the child.\n\n### Impact\n\nThe impact is denial of service. Confidentiality and integrity are not affected.\n\nSince `bracex` is a library, the issue affects any application that passes attacker-controlled input to `expand` or `iexpand`, including glob patterns (directly or via libraries built on `bracex`), file names, configuration values, and request fields. Each payload mentioned in this report should fit into any common request size limit. An application that sets a strict `limit` and handles `ExpansionLimitException`, as the documentation implies, remains affected: the empty-slot bypass returns over-limit results without raising, and the crash terminates the process so it cannot be caught at all.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "bracex",
+        "purl": "pkg:pypi/bracex"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "2.7"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "1.0",
+        "1.0.1",
+        "1.0.2",
+        "1.1",
+        "1.1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "2.0",
+        "2.0.1",
+        "2.1",
+        "2.1.1",
+        "2.2",
+        "2.2.1",
+        "2.3",
+        "2.3.post1",
+        "2.4",
+        "2.5",
+        "2.5.post1",
+        "2.6"
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 2.6",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-q3p5-v4g2-85hm/GHSA-q3p5-v4g2-85hm.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/bracex/security/advisories/GHSA-q3p5-v4g2-85hm"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-62981"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/bracex/commit/1251f7b93b5de54cc3956ab37cb780dc1e5e1676"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/bracex/commit/2e466c31385de3a0c7dd925dff05ce604733c48c"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/facelessuser/bracex"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/bracex/blob/2.7/docs/src/markdown/about/changelog.md"
+    }
+  ]
+}

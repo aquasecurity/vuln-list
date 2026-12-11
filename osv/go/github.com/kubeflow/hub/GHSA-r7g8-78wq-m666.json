@@ -1,0 +1,61 @@
+{
+  "id": "GHSA-r7g8-78wq-m666",
+  "modified": "2026-12-11T00:45:33.655327452Z",
+  "published": "2026-12-11T00:34:16Z",
+  "aliases": [
+    "CVE-2026-63631"
+  ],
+  "summary": "Kubeflow Model Registry allows cross-tenant access through an overly broad Istio authorization policy",
+  "details": "## Summary\n\nThe Kubeflow Model Registry core REST server performs no authentication or authorization of its own. It never reads the caller identity; the only Authorization reference anywhere in the server is a CORS allowlist. Tenancy is meant to be enforced by deploying one Model Registry per profile namespace and by the Istio AuthorizationPolicy shipped in options/istio. That policy contains a rule that allows any request carrying a non-empty Authorization header as long as it does not also carry a kubeflow-userid header, with no constraint on the caller principal or source namespace, and the project ships no RequestAuthentication to validate the token. Because Istio ALLOW policies are additive, this rule widens access past the per-namespace owner-only baseline: any pod in any namespace can present its own ServiceAccount token, omit the kubeflow-userid header, and reach another tenant's Model Registry to read, modify, and remove its registered models, versions, and artifacts. I confirmed the full cross-tenant read, tamper, and removal on a live mesh.\n\n## Details (code-confirmed, HEAD 10b66f6)\n\n1. The core server has no application-layer authorization. The generated router installs only a logger and a CORS handler (`internal/server/openapi/routers.go:39-58`); the sole Authorization reference is the CORS allowlist (`internal/server/openapi/routers.go:45`). The one custom middleware rejects null bytes only (`internal/platform/server/middleware/validation.go:36`, wired at `internal/server/middleware/router.go:11`). No handler reads a caller identity, a token, or a namespace.\n\n2. The only shipped tenancy gate is the Istio AuthorizationPolicy in options/istio. Rule 2 allows a request when the Authorization header is present (values [\"*\"], a presence-only match) and the kubeflow-userid header is absent (notValues [\"*\"]), with no source principal and no source namespace constraint (`manifests/kustomize/options/istio/istio-authorization-policy.yaml:21-27`).\n\n3. No RequestAuthentication resource exists in the manifests, so the bearer token is never validated. The rule fires on the presence of any non-empty Authorization header. Every pod has a ServiceAccount token mounted by default, so every in-mesh pod satisfies the rule trivially.\n\n4. The deployable manifests ship no NetworkPolicy for the core server (only an unrelated metrics policy under options/controller). When the Model Registry is deployed into a profile namespace, as the install guide documents, nothing at layer 3 restricts which namespaces can connect to model-registry-service:8080.\n\nBecause Istio evaluates ALLOW policies additively, a request is permitted if any applicable ALLOW rule matches. Rule 2 is an unconditional ALLOW for any mesh client that presents a token and drops one header, so it overrides the owner-only baseline rather than narrowing it. The Model Registry service name and port are fixed, and the profile namespace name is visible in the dashboard, so the victim endpoint model-registry-service.\u003cprofile\u003e.svc.cluster.local:8080 is directly addressable by a co-tenant.\n\n## Proof of concept (runtime, validated)\n\nCluster with Istio (k8s 1.34, Istio 1.24.2). Baseline: a global deny-by-default AuthorizationPolicy in istio-system; in the victim namespace kf-alice an owner-only ns-owner-access-istio policy modeled on the per-namespace policy the profile mechanism generates (allows only the namespace owner principal and ingress-gateway traffic carrying the owner kubeflow-userid header); and in kf-alice the exact model-registry-service policy from options/istio. The attacker pod runs in kf-mallory, sidecar injected, using its own ServiceAccount token (system:serviceaccount:kf-mallory:default), with no RBAC in kf-alice.\n\nMechanism (Tier 1), against a workload labeled component: model-registry-server in kf-alice:\n\n```\nCASE 1  own bearer token, no kubeflow-userid   -\u003e HTTP 200   (allowed, cross-tenant)\nCASE 2  bearer token + kubeflow-userid header   -\u003e HTTP 403   (denied, spoof guard works)\nCASE 3  no Authorization header                 -\u003e HTTP 403   (denied)\n```\n\nControl (additive-ALLOW proof). With the model-registry-service policy removed, leaving the global deny-all and the owner-only baseline, CASE 1 is denied on every attempt (HTTP 403, eight times, after full config propagation). Re-applying the model-registry-service policy returns CASE 1 to HTTP 200. The owner-only baseline alone correctly denies the foreign caller; the shipped Model Registry policy is the sole reason the cross-tenant request is allowed. istioctl authz check on the workload pod listed three ALLOW policies on the inbound listener (global-deny-all.istio-system, ns-owner-access-istio.kf-alice, model-registry-service.kf-alice). The mesh identified the caller positively: the request the workload received carried X-Forwarded-Client-Cert with URI=spiffe://cluster.local/ns/kf-mallory/sa/default, and the policy allowed it anyway.\n\nFull realism (Tier 2), against the real Model Registry. I deployed the real kubeflow/model-registry (overlays/db plus options/istio) into kf-alice and seeded data as the owner:\n\n```\nRegisteredModel id=1  name=alice-fraud-detector\nModelVersion    id=2  name=v1\nModelArtifact   id=1  name=fraud-weights  uri=s3://alice-trusted-bucket/fraud/v1/model.pkl\n```\n\nFrom the kf-mallory pod, own token, no kubeflow-userid header, against model-registry-service.kf-alice.svc.cluster.local:8080:\n\n```\n[C] GET /api/model_registry/v1alpha3/registered_models                 -\u003e HTTP 200\n      read name=alice-fraud-detector, state LIVE\n    GET /api/model_registry/v1alpha3/model_versions/2/artifacts         -\u003e HTTP 200\n      read uri=s3://alice-trusted-bucket/fraud/v1/model.pkl\n\n[I] PATCH /api/model_registry/v1alpha3/model_artifacts/1\n      {\"uri\":\"s3://mallory-evil-bucket/backdoored/model.pkl\"}            -\u003e HTTP 200\n      owner read-back: uri=s3://mallory-evil-bucket/backdoored/model.pkl\n\n[A] PATCH /api/model_registry/v1alpha3/registered_models/1\n      {\"state\":\"ARCHIVED\"}                                              -\u003e HTTP 200\n      owner read-back: state=ARCHIVED\n```\n\nThe same attacker performed full cross-tenant CRUD with one HTTP request per operation and only its own ServiceAccount token. The runnable script and the captured transcript are in the report directory.\n\n## Impact\n\nCross-tenant confidentiality, integrity, and availability over another tenant's Model Registry from an unprivileged co-tenant pod. The most damaging is integrity: rewriting a ModelArtifact URI is a supply-chain swap, because a serving runtime such as KServe resolves the artifact URI to fetch the model it serves, so the attacker controls what another tenant serves in production. The attacker also reads all model metadata and storage locations and can archive or alter a tenant's models. No credentials in the victim namespace and no Kubernetes API access are required.\n\n## Remediation\n\n1. Constrain the mesh policy by caller identity. Replace the presence-only Authorization rule with one that limits the source by principal and namespace (the namespace owner principals and the ingress gateway), as the per-namespace owner policy already does. The rule must not match arbitrary in-mesh callers.\n2. Ship a RequestAuthentication so the JWT is validated, and authorize on validated claims rather than on header presence.\n3. Add application-layer authorization in the core server so isolation does not depend solely on one mesh policy being present and correct; authorize each request against the namespace the server belongs to.\n4. Ship a default-deny NetworkPolicy for the core server in the deployable manifests so the data-plane reachability of a per-namespace Model Registry matches the tenant model.\n\n## Related\n- manifests/kustomize/options/istio/istio-authorization-policy.yaml#L21-L27 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/manifests/kustomize/options/istio/istio-authorization-policy.yaml#L21-L27\n- manifests/kustomize/options/istio/istio-authorization-policy.yaml#L1-L27 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/manifests/kustomize/options/istio/istio-authorization-policy.yaml#L1-L27\n- internal/server/openapi/routers.go#L39-L58 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/internal/server/openapi/routers.go#L39-L58\n- internal/server/openapi/routers.go#L45 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/internal/server/openapi/routers.go#L45\n- internal/platform/server/middleware/validation.go#L36 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/internal/platform/server/middleware/validation.go#L36\n- internal/server/middleware/router.go#L11 https://github.com/kubeflow/model-registry/blob/10b66f6aa3b532b63cf3ac9d8bcefa8efd253659/internal/server/middleware/router.go#L11\n- Istio AuthorizationPolicy reference (ALLOW actions are additive) https://istio.io/latest/docs/reference/config/security/authorization-policy/\n- Istio conditions reference (values [\"*\"] matches any non-empty value) https://istio.io/latest/docs/reference/config/security/conditions/\n- Istio issue 37394 (additive-ALLOW semantics, overly broad ALLOW widening access) https://github.com/istio/istio/issues/37394\n- Kubeflow issue 6702 (kubeflow-userid trusted identity header, in-cluster spoofing) https://github.com/kubeflow/kubeflow/issues/6702\n\n## Disclosure\nPer the Kubeflow security process: a GitHub Security Advisory on kubeflow/model-registry, or the private list ksc@kubeflow.org. Never a public issue.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "github.com/kubeflow/hub",
+        "purl": "pkg:golang/github.com/kubeflow/hub"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.3.11"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-r7g8-78wq-m666/GHSA-r7g8-78wq-m666.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/kubeflow/hub/security/advisories/GHSA-r7g8-78wq-m666"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-63631"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/kubeflow/hub/pull/2941"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/kubeflow/hub/commit/4bbb86556300f8708eabe13abdd08e7124aececf"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/kubeflow/hub"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/kubeflow/hub/releases/tag/py-v0.3.11"
+    }
+  ]
+}
