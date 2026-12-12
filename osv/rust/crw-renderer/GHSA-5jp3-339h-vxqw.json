@@ -1,0 +1,98 @@
+{
+  "id": "GHSA-5jp3-339h-vxqw",
+  "modified": "2026-12-11T22:30:05.350732699Z",
+  "published": "2026-12-11T22:24:21Z",
+  "aliases": [
+    "CVE-2026-87007"
+  ],
+  "summary": "fastCRW: SSRF via JS-Rendering (CDP) Tiers Bypasses URL Safety Filter in crw Allows Attacker to Read Internal Network Responses via Open Redirect",
+  "details": "**Summary**\n\nIn `crw-server`, the SSRF allow/deny-list (`crw_core::url_safety`) is enforced only once, against the caller-supplied `url`, before the request is dispatched to a renderer; the CDP-driven JS-rendering tiers (LightPanda — the default JS renderer — and Chrome) then drive the target page via `Page.navigate` and follow every subsequent redirect, JS-triggered navigation, and in-page XHR/fetch entirely inside the browser's own network stack, with no further call into `url_safety` at any point, allowing an authenticated (or, on a default no-key deployment, unauthenticated) caller who sets `renderJs:true` to pivot the crawler into RFC1918/loopback/link-local address space via a single external open redirect and read back the internal service's response in the API response body.\n\n**Product**\n\nfastCRW / `crw` — `crw-server` (REST API, also reachable identically through the in-process `crw-mcp` MCP tool layer, which calls the same `crw_server::routes::mcp::call_tool` code path).\n\n**Tested Version**\n\nCommit `9f1e5ea5555bbf29cd41e454902be0cd804a15e4` (`v0.28.0`, tip of `main` at test time), built and run via the project's own `docker-compose.yml --profile heavy`.\n\n**Estimated CVSS v3.1**\n\n`CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` — **7.5 (High)**\n\n- `PR:N`: the shipped self-host default (`config.docker.toml`) has no `[auth]`/`api_keys` section, matching the \"open by design\" default already documented in `GHSA-qq8c-fch4-cxq7`. A deployment that *does* configure API keys downgrades this to `PR:L` (any single authenticated tenant can still pivot the shared engine into whatever internal network it runs on) — the bug is not mitigated by adding keys, only re-gated.\n- `I:N/A:N`: the PoC demonstrates read-back of an internal HTTP response (confidentiality). No write/state-changing action against an internal target was exercised or is claimed.\n- `S:U`: disclosure is mediated entirely through the vulnerable component's own API response channel.\n\n**Details**\n\nRoot cause: the CDP/browser renderer path never calls `crw_core::url_safety` after the one check done at the route layer.\n\n- `crates/crw-server/src/routes/scrape.rs:29-34` (identically in `crawl.rs:47/136`, `map.rs:73/58`, `extract.rs:178/95`, `batch.rs:111/102`, `v2/*`, `routes/mcp.rs:25`) — the *only* SSRF check in the entire request lifecycle for a JS-rendered request: `crw_core::url_safety::validate_safe_url_resolved(\u0026parsed_url)` runs once against the caller's literal `url`, before the renderer is ever invoked.\n- `crates/crw-renderer/src/cdp.rs:2621-2631` — `fetch_inner`'s `work` future sends `Page.navigate` with the raw `url` straight to the CDP endpoint (shared by both the `chrome` and `lightpanda` tiers — both speak CDP through this same function). Chrome/LightPanda then performs its own DNS resolution and follows any server-side redirect, `\u003cmeta http-equiv=\"refresh\"\u003e`, or JS `location` change internally. No call into `url_safety` exists anywhere in `cdp.rs`.\n- `crates/crw-renderer/src/blocklist.rs:1-124` — the only per-request `Fetch.requestPaused` interception logic that runs during a CDP render (wired in `cdp.rs` around lines 930-1002). It filters ad/tracker hosts and blocked resource types (images, fonts, etc.) for bandwidth/noise reasons only — it never checks a request's destination against private/loopback/link-local ranges.\n- `crates/crw-crawl/src/single.rs:559-569` — the only place the post-navigation `final_url` is inspected at all. `redirect_is_material()` only decides whether to attach a cosmetic `\"redirected_to: \u003curl\u003e\"` string to `data.warnings` (to flag \"you got the wrong page,\" per the comment referencing `northernair.ca`) — it never calls `url_safety::validate_safe_url*` and never fails the request.\n- Contrast: `crates/crw-renderer/src/http_only.rs:291` — the plain-HTTP (non-JS) tier correctly wraps its `reqwest::Client` in `crw_core::url_safety::safe_redirect_policy()`, which re-validates (with DNS resolution) every redirect hop. This is exactly the protection missing from the CDP tiers. Dynamically confirmed: the same PoC request with `renderJs:false` is correctly rejected (`\"error following redirect\"`, see baseline screenshot).\n\n**Proof of Concept**\n\nDynamically confirmed against the project's own `docker-compose.yml --profile heavy` stack (`crw` + `lightpanda` + `chrome`, built from the tested commit).\n\n1. Stood up an \"internal service\" stand-in on the same Docker bridge network as `crw`/`chrome`/`lightpanda` (`docker network: source_default`), at private address `172.19.0.6` — a plain nginx container serving a page with realistic internal-looking content (title \"Internal Ops Console\", a session-token-shaped value).\n2. Baseline — confirm the filter works normally:\n   ```\n   curl -s -X POST http://127.0.0.1:3000/v1/scrape -H \"Content-Type: application/json\" \\\n     -d '{\"url\":\"http://172.19.0.6/\",\"renderJs\":false}'\n   → {\"success\":false,\"error\":\"Invalid request: Access to 172.19.0.6 is not allowed\", ...}\n\n   curl -s -X POST http://127.0.0.1:3000/v1/scrape -H \"Content-Type: application/json\" \\\n     -d '{\"url\":\"https://httpbin.org/redirect-to?url=http://172.19.0.6/\u0026status_code=302\",\"renderJs\":false}'\n   → {\"success\":false,\"error\":\"HTTP request failed: error following redirect ...\", ...}\n   ```\n   (screenshot: `evidence/ssrf_baseline_blocked.png`)\n3. Bypass — same redirect, JS-rendering tier requested:\n   ```\n   curl -s -X POST http://127.0.0.1:3000/v1/scrape -H \"Content-Type: application/json\" \\\n     -d '{\"url\":\"https://httpbin.org/redirect-to?url=http://172.19.0.6/\u0026status_code=302\",\"renderJs\":true,\"renderer\":\"chrome\",\"formats\":[\"markdown\"]}'\n   ```\n   Result: `HTTP 200`, `\"success\":true`, `\"data\":{\"markdown\":\"# Internal Ops Console\\n\\n# internal-ops.crw-lab.local\\n\\nNode role: primary\\n\\nBuild: 2026.08.02-rc3\\n\\nSession token: 8f3d1c9a7e2b4460b9e5d6a1c0f7e3d2\", ..., \"warnings\":[\"redirected_to: http://172.19.0.6/\"], \"renderDecision\":{\"kind\":\"userPinned\",\"renderer\":\"chrome\"}}` — the internal server's content is returned to the caller; the tool's own `redirected_to` warning shows it *knows* it followed the request to the blocked address and returns the content anyway. (screenshot: `evidence/ssrf_chrome_tier_bypass.png`)\n4. Confirmed the bypass also fires on the **default** fallback chain with no explicit renderer pin (`\"renderJs\":true` alone — the ordinary way a caller asks for JS rendering): the ladder picked `lightpanda` (`\"renderDecision\":{\"kind\":\"autoDefault\",\"chosen\":\"lightpanda\"}`, `\"renderedWith\":\"lightpanda\"`) and returned the same internal content, proving both CDP tiers (not just `chrome`) share the gap.\n\n`https://httpbin.org/redirect-to` stands in for \"any externally reachable URL that 302s\"; a real attacker would host this on their own domain. `172.19.0.6` stands in for any address in the ranges `url_safety` is designed to block (RFC1918, loopback, link-local/169.254.169.254 cloud metadata, `.internal`) — the bypass happens before any range check runs (the CDP path never calls `url_safety` at all), so it is not specific to this one blocked range. A live cloud-metadata endpoint was not available in this local lab, so that specific target was not directly exercised; it is a direct, code-traced extrapolation, not an untested claim.\n\n**Impact**\n\nAny caller able to reach `/v1/scrape`, `/v2/scrape`, `/v1/crawl`, `/v1/map`, `/v1/extract`, their batch/v2 equivalents, or the equivalent MCP tools — with `renderJs:true` — can use the target crw deployment as an open internal-network proxy: read responses from the deployer's loopback services, RFC1918-addressed internal services (databases, admin panels, internal APIs), and — on any cloud-hosted deployment — the instance's cloud-metadata endpoint (`169.254.169.254`), potentially recovering IAM/instance credentials. On the shipped self-host default (no API keys configured) this requires no authentication at all.\n\n**Weaknesses**\n\n- CWE-918: Server-Side Request Forgery (SSRF)\n- CWE-441: Unintended Proxy or Intermediary ('Confused Deputy')\n\n**Remediation**\n\nThe `Fetch.requestPaused` interception pump already wired into the CDP tiers (`crates/crw-renderer/src/cdp.rs`, driven by `Blocklist` in `blocklist.rs`) is the natural choke point: extend it (or add a sibling check invoked from the same pump, for both the `chrome` and `lightpanda` backends) to call `crw_core::url_safety::validate_safe_url` against every intercepted request's URL — covering the initial navigation, every redirect hop, every JS-driven navigation, and every same-page XHR/fetch/iframe load — and `Fetch.failRequest` anything that resolves to a blocked host, matching what `safe_redirect_policy()` already does for the `http_only` tier. Note this means `Fetch.enable`/interception can no longer stay conditionally off when SSRF protection depends on it running. As defense in depth, also turn the existing post-navigation `final_url` check in `crates/crw-crawl/src/single.rs:559-569` from a cosmetic `warnings` entry into a hard failure via `url_safety::validate_safe_url_resolved`, to catch whatever slips past interception (e.g. a very first response racing `Fetch.enable`'s setup).\n\n**Credit**\n\nDostxodjayev Abdullox\n\n\n`evidence/ssrf_baseline_blocked.png`:\n\u003cimg width=\"2704\" height=\"980\" alt=\"ssrf_baseline_blocked\" src=\"https://github.com/user-attachments/assets/084a96e1-f712-44ed-bcc5-74f98e9ac8c6\" /\u003e\n\n\n`evidence/ssrf_chrome_tier_bypass.png`:\n\u003cimg width=\"2704\" height=\"980\" alt=\"ssrf_chrome_tier_bypass\" src=\"https://github.com/user-attachments/assets/5b65608e-d1e5-42ff-a717-e59dc7024654\" /\u003e\n\n**Remediation**\n\nFixed in **v0.30.0**. Upgrade to `0.30.0` or later.\n\nThe CDP render tiers now validate every outbound destination the browser attempts, not only the caller-supplied URL:\n\n- `Fetch.enable` is turned on unconditionally for every CDP render, and each paused request is judged before it is allowed to continue. A request to a blocked destination is failed with `BlockedByClient`.\n- The judgement runs the same `crw_core::url_safety` policy used at the route layer, split so a browser-produced URL is checked for its destination only (the length, scheme and null-byte rules that apply to caller input are not re-applied). Schemes other than http(s), `data`, `blob` and `about` are refused.\n- Resolution results are memoised per render (allow verdicts only) and bounded by a per-render and a global semaphore, so the added DNS work cannot be used to amplify load.\n- A denial caused by policy is now distinguishable from a resolver failure (`outbound` vs `outbound_unresolved`), so a blocked internal target is never reported as a transient network error.\n- Child targets (popups, `window.open`, OOPIFs) are auto-attached and given their own interception before they are allowed to run. A child that cannot be instrumented is closed rather than left uninstrumented.\n- `Fetch.disable` is no longer issued at teardown, because it auto-continues any still-paused request. Leftover paused requests are failed explicitly instead.\n- The bundled LightPanda service is additionally launched with `--block-private-networks` and an explicit `--block-cidrs` list, covering the paths inside that browser that never surface as an interceptable request.\n\n**Known limits**\n\nThese are documented rather than closed, and are tracked separately:\n\n- WebSocket handshakes never surface as `Fetch.requestPaused`, so they are not covered by the interception layer on the Chromium tiers. They are covered on LightPanda by the launch flags above.\n- No IP pinning is performed between validation and the browser's own connect, so a DNS-rebinding window remains on the Chromium tiers.\n- Browser-scope targets such as service workers do not attach to a page session and are not instrumented.\n\n**Impact on the managed service**\n\nThe hosted service was not exploitable in the way a self-hosted deployment is: its engine already ran behind an egress filter that denied RFC1918, loopback and link-local destinations. Self-hosted deployments were affected and should upgrade.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "crates.io",
+        "name": "crw-renderer",
+        "purl": "pkg:cargo/crw-renderer"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.30.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 0.29.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-5jp3-339h-vxqw/GHSA-5jp3-339h-vxqw.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "crates.io",
+        "name": "crw-server",
+        "purl": "pkg:cargo/crw-server"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.30.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 0.29.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-5jp3-339h-vxqw/GHSA-5jp3-339h-vxqw.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/security/advisories/GHSA-5jp3-339h-vxqw"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/us/crw/security/advisories/GHSA-5jp3-339h-vxqw"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-87007"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/pull/410"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/commit/30ca299d15b65b352e67edf90ccf28eb33f6cc02"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/commit/4695bfaa6a1f3f739d2f6888c1a376db77c06c22"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/commit/d57f6a411cff2c6c009a54b43b2daef79583e437"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/fastcrw/crw/releases/tag/v0.30.0"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/us/crw"
+    }
+  ]
+}
