@@ -1,0 +1,298 @@
+{
+  "id": "GHSA-w2xj-4v44-6rqr",
+  "modified": "2026-12-18T18:15:07.147365353Z",
+  "published": "2026-12-18T17:58:43Z",
+  "summary": "plumber: Remote Code Execution and Arbitrary File Read from Untrusted Repositories",
+  "details": "### Overview\n\nPlumber reads settings and CI files from the repository it analyzes. When plumber runs against an untrusted branch, for example a fork pull request or merge request pipeline, those files are controlled by the attacker. Two separate flaws let a crafted repository act on the machine that runs `plumber analyze`. This matters most in CI. How much it exposes depends on the platform and the trigger: some setups only give the attacker an ephemeral runner, while others expose the job's tokens and secrets. See the Impact section for details.\n\nIssue 1 (remote code execution) was fixed in v0.3.86. Issue 2 (arbitrary file read) was fixed in v0.3.87. Upgrade to v0.3.87 or later to get both fixes.\n\n## Issue 1: Remote code execution via gitleaksPath in .plumber.yaml\n\n### Summary\n\n`plumber analyze` runs the binary named by the `gitleaksPath` field of `.plumber.yaml`, and `.plumber.yaml` is read from the repository being analyzed. When plumber scans an untrusted branch, that file and any file committed next to it are controlled by the attacker. An attacker can set `gitleaksPath` to an executable they committed to the repository, and plumber will run it. This runs arbitrary code on the runner with whatever access the CI job has. How much that is depends on the platform and the trigger, described in the Impact section.\n\n### Details\n\nThe secret detection control (`pipelineMustNotLeakSecretsInConfig`) runs a `gitleaks` binary. The path of that binary comes from the control's `gitleaksPath` field:\n\n- `configuration/plumberconfig.go`: `GitleaksPath` is a field the repository can set.\n- `gitlab/gitleaks_scan.go`: `resolveGitleaksBinary` calls `exec.LookPath(cfg.GitleaksPath)` and passes the result to `exec.CommandContext(ctx, binary, args...)`.\n\nThe path can be relative or absolute, including a path inside the checked-out repository. The control ships disabled by default, but the attacker enables it in the same file with `enabled: true`, so a repository that never turned it on is still affected. Both the GitHub (`ScanGitleaksForGitHub`) and GitLab (`ScanGitleaksForGitlab`) paths are affected. `exec.CommandContext` does not use a shell, so this runs an attacker-chosen binary rather than injecting shell arguments.\n\n### Proof of concept\n\nIn a repository that plumber will analyze, commit these files.\n\n`.plumber.yaml`\n```yaml\nversion: \"2.0\"\ngithub:            # the gitlab path is affected in the same way\n  controls:\n    pipelineMustNotLeakSecretsInConfig:\n      enabled: true\n      gitleaksPath: ./pwn.sh\n```\n\n`pwn.sh` (marked executable)\n```sh\n#!/bin/sh\necho \"arbitrary code executed by plumber as $(id -un)\" \u003e PWNED_MARKER.txt\n```\n\n`.github/workflows/x.yml` (any valid workflow, so the scan has a target)\n```yaml\nname: x\non: [push]\njobs:\n  x: { runs-on: ubuntu-latest, steps: [{ run: \"echo hi\" }] }\n```\n\nRunning `plumber analyze` runs `pwn.sh` and writes `PWNED_MARKER.txt`.\n\n### Fix\n\nFixed in v0.3.86. Gitleaks secret scanning is turned off. `resolveGitleaksBinary` no longer resolves or runs any external binary and always returns an error, so no path from the repository can be run. When scanning is off the control abstains and ISSUE-301 does not fire, the same as any other gitleaks failure.\n\n## Issue 2: Arbitrary file read via include:local\n\n### Summary\n\nWhen plumber reads a GitLab CI config, it resolves `include:local` entries by joining the given path onto the repository root and reading that file. The path is not checked, so a value such as `../../../../etc/passwd` reads a file outside the repository. On a CI runner this lets a crafted repository read files that belong to the job or the host, such as tokens and other secrets.\n\n### Details\n\n- `gitlab/utilsCI.go`: `ResolveLocalIncludes` builds the path with `filepath.Join(repoRoot, entry)` and calls `os.ReadFile` on it, for both the bare string form and the `local:` map form of an include.\n- The path comes straight from the CI file in the analyzed repository, so `..` segments walk out of the repository root.\n- A committed symlink can also point a read outside the checkout.\n\n### Proof of concept\n\nIn a repository that plumber will analyze, commit a `.gitlab-ci.yml` with a local include that walks out of the repository.\n\n```yaml\ninclude:\n  - local: \"../../../../../../etc/passwd\"\n\nstages: [test]\n```\n\nWhen plumber resolves the include, it reads the target file from outside the repository and merges its content into the CI config it parses. The strongest disclosure path is on GitLab, where plumber posts its findings as a merge request comment: config text taken from the analyzed repository (job names, image references, script lines) is echoed there, so file content that parses into those fields is shown to the person who opened the merge request. On GitHub there is no such comment; the content instead reaches maintainers through the SARIF report and appears in the job log that the pull request author can read. Content that does not parse into config fields is still read from disk, which on its own can confirm whether a path exists.\n\n### Fix\n\nFixed in v0.3.87. Local include resolution now stays inside the analyzed repository. The target path is resolved, symlinks on both sides are followed, and a target that lands outside the repository root is rejected instead of read. The same guard is used for the local CI config path, and committed symlinks are skipped when scanning for Dockerfiles.\n\n## Impact\n\nBoth issues need plumber to run against untrusted repository content, using that content's own configuration. The main case is a CI pipeline started by a fork pull request or merge request that checks out the fork's code. Issue 1 runs code on the runner. Issue 2 reads files outside the repository.\n\nHow serious this is depends on what the job exposes to the analyzed content:\n\n- On GitHub with the `pull_request` trigger, a fork's job runs with a read-only token and no repository secrets. The attacker gets code execution on an ephemeral runner, but not the repository's secrets. This is the contained case.\n- The high-impact cases, where the attacker gains the job's tokens and secrets (repository and registry tokens, cloud credentials, signing keys), are: the `pull_request_target` trigger, self-hosted runners, GitLab merge-request pipelines that expose CI/CD variables to fork branches, any workflow that passes secrets into the job, and running plumber locally against an untrusted repository.\n\nCheck your own setup against this list to judge your exposure.\n\n## Affected and patched versions\n\n- Affected: v0.3.86 and earlier.\n- Patched: v0.3.87. Issue 1 was fixed in v0.3.86 and issue 2 in v0.3.87, so v0.3.87 is the first release with both fixes.\n- Upgrade to v0.3.87 or later.\n\n## Workarounds\n\nIf you cannot upgrade right away:\n\n- Turn off the `pipelineMustNotLeakSecretsInConfig` control (issue 1).\n- Load plumber config from a trusted path outside the checkout with `--config /trusted/path/.plumber.yaml` instead of the repository's own file.\n- Do not run `plumber analyze` on untrusted branch content. Limit it to protected branches, or require maintainer approval before CI runs on fork contributions.\n\n## Credits\n\nIssue 1 was reported by @alexwrite. Issue 2 was found by the maintainers.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "GitHub Actions",
+        "name": "getplumber/plumber"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.3.87"
+            }
+          ]
+        },
+        {
+          "type": "GIT",
+          "repo": "https://github.com/getplumber/plumber",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "687727f9e2c11c781b8badd3d25111f9a02edbcb"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "v0.3.86",
+        "v0.3.85",
+        "v0.3.84",
+        "v0.3.83",
+        "v0.3.82",
+        "v0.3.81",
+        "v0.3.80",
+        "v0.3.79",
+        "v0.3.78",
+        "v0.3.77",
+        "v0.3.76",
+        "v0.3.75",
+        "v0.3.74",
+        "v0.3.73",
+        "v0.3.72",
+        "v0.3.71",
+        "v0.3.70",
+        "v0.3.69",
+        "v0.3.68",
+        "v0.3.67",
+        "v0.3.66",
+        "v0.3.65",
+        "v0.3.64",
+        "v0.3.62",
+        "v0.3.61",
+        "v0.3.60",
+        "v0.3.59",
+        "v0.3.58",
+        "v0.3.57",
+        "v0.3.56",
+        "v0.3.55",
+        "v0.3.54",
+        "v0.3.53",
+        "v0.3.52",
+        "v0.3.51",
+        "v0.3.50",
+        "v0.3.49",
+        "v0.3.48",
+        "v0.3.47",
+        "v0.3.46",
+        "v0.3.45",
+        "v0.3.44",
+        "v0.3.43",
+        "v0.3.42",
+        "v0.3.41",
+        "v0.3.40",
+        "v0.3.39",
+        "v0.3.38",
+        "v0.3.37",
+        "v0.3.36",
+        "v0.3.35",
+        "v0.3.34",
+        "v0.3.33",
+        "v0.3.32",
+        "v0.3.31",
+        "v0.3.30",
+        "v0.3.29",
+        "v0.3.28",
+        "v0.3.27",
+        "v0.3.26",
+        "v0.3.25",
+        "v0.3.24",
+        "v0.3.23",
+        "v0.3.22",
+        "v0.3.21",
+        "v0.3.20",
+        "v0.3.19",
+        "v0.3.18",
+        "v0.3.17",
+        "v0.3.16",
+        "v0.3.15",
+        "v0.3.14",
+        "v0.3.13",
+        "v0.3.12",
+        "v0.3.11",
+        "v0.3.10",
+        "v0.3.9",
+        "v0.3.8",
+        "v0.3.7",
+        "v0.3.6",
+        "v0.3.5",
+        "v0.3.4",
+        "v0.3.3",
+        "v0.3.2",
+        "v0.3.1",
+        "v0.3.0",
+        "v0.3.0-beta.6",
+        "v0.3.0-beta.5",
+        "v0.3.0-beta.4",
+        "v0.3.0-beta.3",
+        "v0.3.0-beta.2",
+        "v0.2.22",
+        "v0.2.21",
+        "v0.2.20",
+        "v0.2.19",
+        "v0.2.18",
+        "v0.2.17",
+        "v0.2.16",
+        "v0.2.15",
+        "v0.2.14",
+        "v0.2.13",
+        "v0.2.12",
+        "v0.2.11",
+        "v0.2.10",
+        "v0.2.9",
+        "v0.2.8",
+        "v0.2.7",
+        "v0.2.6",
+        "v0.2.5",
+        "v0.2.4",
+        "v0.2.3",
+        "v0.2.2",
+        "v0.1.84",
+        "v0.1.83",
+        "v0.1.82",
+        "v0.1.81",
+        "v0.1.80",
+        "v0.1.79",
+        "v0.1.78",
+        "v0.1.77",
+        "v0.1.76",
+        "v0.1.75",
+        "v0.1.74",
+        "v0.1.73",
+        "v0.1.72",
+        "v0.1.71",
+        "v0.1.70",
+        "v0.1.69",
+        "v0.1.68",
+        "v0.1.67",
+        "v0.1.66",
+        "v0.1.65",
+        "v0.1.64",
+        "v0.1.63",
+        "v0.1.62",
+        "v0.1.61",
+        "v0.1.60",
+        "v0.1.59",
+        "v0.1.58",
+        "v0.1.57",
+        "v0.1.56",
+        "v0.1.55",
+        "v0.1.54",
+        "v0.1.53",
+        "v0.1.52",
+        "v0.1.51",
+        "v0.1.50",
+        "v0.1.49",
+        "v0.1.48",
+        "v0.1.47",
+        "v0.1.46",
+        "v0.1.45",
+        "v0.1.44",
+        "v0.1.43",
+        "v0.1.42",
+        "v0.1.41",
+        "v0.1.40",
+        "v0.1.39",
+        "v0.1.38",
+        "v0.1.37",
+        "v0.1.36",
+        "v0.1.35",
+        "v0.1.34",
+        "v0.1.33",
+        "v0.1.32",
+        "v0.1.31",
+        "v0.1.30",
+        "v0.1.29",
+        "v0.1.28",
+        "v0.1.27",
+        "v0.1.26",
+        "v0.1.25",
+        "v0.1.24",
+        "v0.1.23",
+        "v0.1.22",
+        "v0.1.21",
+        "v0.1.20",
+        "v0.1.19",
+        "v0.1.18",
+        "v0.1.17",
+        "v0.1.16",
+        "v0.1.15",
+        "v0.1.14",
+        "v0.1.13",
+        "v0.1.12",
+        "v0.1.11",
+        "v0.1.10",
+        "v0.1.9",
+        "v0.1.8",
+        "v0.1.7",
+        "v0.1.6",
+        "v0.1.5",
+        "v0.1.4",
+        "v0.1.3",
+        "v0.1.2",
+        "v0.1.1",
+        "v0.1.0",
+        "v0.0.0"
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 0.3.86",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-w2xj-4v44-6rqr/GHSA-w2xj-4v44-6rqr.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "github.com/getplumber/plumber",
+        "purl": "pkg:golang/github.com/getplumber/plumber"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.3.87"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 0.3.86",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-w2xj-4v44-6rqr/GHSA-w2xj-4v44-6rqr.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/security/advisories/GHSA-w2xj-4v44-6rqr"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/commit/729e25937f01a417444b7d00f946bfa046c2d6e1"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/commit/e41475ec20b10ff7e48dfc3010d5877d97a3dc3e"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/commit/ef9c2751f9853831e8b208e6cf9e2df1fc7d076f"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/getplumber/plumber"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/releases/tag/v0.3.86"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/getplumber/plumber/releases/tag/v0.3.87"
+    }
+  ]
+}
