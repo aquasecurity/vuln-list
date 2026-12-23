@@ -1,0 +1,127 @@
+{
+  "id": "GHSA-5fhc-4v76-7q52",
+  "modified": "2026-12-22T19:01:04.136999882Z",
+  "published": "2026-12-22T18:42:19Z",
+  "aliases": [
+    "CVE-2026-141598"
+  ],
+  "summary": "Wildcard Match: Polynomial-time ReDoS when matching untrusted paths against patterns with several `**` (`GLOBSTAR`)",
+  "details": "### Summary\n\nWhen the `GLOBSTAR` flag is enabled, matching a long path against a pattern that has three or more `**` separated by other text, such as `**/src/**/test/**/*.py`, takes time that grows as a high power of the path length. A path of a few kilobytes can keep one CPU core busy for seconds to minutes. An application that matches untrusted paths against such a pattern can be made to stall, which is a denial of service.\n\nThis is a remaining case of [GHSA-53pm-wgxf-c6qf](https://github.com/facelessuser/wcmatch/security/advisories/GHSA-53pm-wgxf-c6qf), which fixed the same kind of backtracking for patterns with several single `*` but left `**` unchanged.\n\n### Details\n\nwcmatch translates a pattern to a regular expression. Each `**` becomes a lazy repetition that may consume any number of directories, and text such as `src` and `test` between two `**` must then be found somewhere after it.\n\nWhen a path does not match, the regular expression engine tries every way to place that text. With `k` of these `**` in a pattern, the number of placements grows roughly as `n^k` for a path of length `n`.\n\nSince 11.2, the translation of patterns that have several single `*` wraps each non-final star, and the text up to the next star, in an atomic group so that the first match is the only one tried. That was not done for `**`, so patterns that have `**` still translated to regular expressions with no atomic groups.\n\nMeasured on 12.0.4 with `**/src/**/test/**/*.py` (three `**`) and a path made of repeated `src/test/` components that does not match:\n\n| `**` in the pattern | 500 bytes | 1,000 bytes | 2,000 bytes | 3,000 bytes |\n|---|---|---|---|---|\n| 2 (`**/src/**/*.py`) | 0.001 s | 0.002 s | 0.007 s | 0.016 s |\n| 3 (`**/src/**/test/**/*.py`) | 0.009 s | 0.07 s | 0.5 s | 1.8 s |\n| 4 (`**/src/**/test/**/dist/**/*.js`) | 0.04 s | 0.5 s | 8.7 s | 44 s |\n\nTimes depend on hardware. The reporter measured 12 s for a 4.3 KB path with three `**`. The growth is the important part: doubling the length of the path multiplies the time by about 8 for three `**` and about 16 for four.\n\nThe same pattern and path take microseconds when `GLOBSTAR` is not enabled, because a single `*` cannot match a path separator and so cannot backtrack across components.\n\n### Impact\n\nAvailability only. A single match call can occupy a CPU core for a time that grows without bound as the path gets longer. No data is read or changed.\n\nAn application is exposed if all of these are true:\n\n- It enables `GLOBSTAR` (`glob.GLOBSTAR`, or `pathlib.GLOBSTAR`). It is not enabled by default.\n- It matches paths that an attacker controls with `glob.globmatch`, `glob.globfilter`, a compiled `glob.compile(...)` matcher, or `pathlib.PurePath.globmatch`. Examples are archive member names, object store keys, upload paths, and routers or filters that take a path from a request.\n- The pattern has three or more `**` with other text between them. The pattern is usually written by the application, not the attacker.\n\nPaths over about 1 KB are enough to matter for four `**`. Linux limits a path in the file system to 4,096 bytes, but names in an archive or an object store key are not limited that way.\n\nWith the `REALPATH` flag, a path that does not exist is rejected before the pattern is used, so the paths must exist for the problem to be reached.\n\n### Proof of concept\n\nNo network, install, or file is needed.\n\n```python\nimport time\nfrom wcmatch import glob\n\npattern = '**/src/**/test/**/dist/**/*.js'\npath = ('src/test/dist/' * 300)[:2876] + 'x.txt'  # does not match: the file name does not end in .js\n\nstart = time.perf_counter()\nglob.globmatch(path, pattern, flags=glob.GLOBSTAR)\nprint(f'{len(path)} bytes: {time.perf_counter() - start:.1f} s')\n```\n\nOn 12.0.4 this takes roughly half a minute on a typical laptop. The same call without `flags=glob.GLOBSTAR` returns in microseconds.\n\n### Patches\n\nFixed in `13.0`.\n\nA `**` that is followed by another `**` is now matched together with the text between them in an atomic group, so that text is matched once. That includes literal text, `?`, character classes, stars, number ranges, and extended glob groups, and it applies to `REALPATH` matching as well.\n\nThe security considerations section of the documentation now lists `GLOBSTAR` along with `EXTGLOB` and `BRACE`, including the cases below.\n\n### Cases the fix does not improve\n\nThese behave as they did in 12.0.4, except where noted:\n\n- **Text between two `**` that can match a hidden name.** A `**` cannot match a hidden name, so it cannot take the place of text that can. An extended glob group with an alternative that starts with a dot is an example: `**/@(src|.cache)/**/test/**/*.py`. So is a dot that follows only groups that can match nothing, as in `**/?(a).git/**/test/**/*.py`, where `?(a).git` matches both `a.git` and the hidden name `.git`. Both are fixed with `DOTMATCH` and `NODOTDIR`, see below. For a dot after such groups, `DOTMATCH` alone is enough.\n- **With `DOTMATCH`, text that can match `.` and `..`.** A `**` cannot match them either, and a name that is only dots followed by a wildcard can, such as `.*`: `**/.*/**/test/**/*.py`. This is fixed with `NODOTDIR`, see below.\n- **With `REALPATH`, a path that exists and crosses a symlink in a `**`.** A different way to match the path may avoid the symlink, so wcmatch matches again without the atomic groups. The path must exist and contain a symlink that a `**` has to cross.\n\nWith `DOTMATCH` and `NODOTDIR` enabled together, the first two cases are fixed, as a wildcard can then no longer match `.` and `..`, and a `**` can absorb every other name the text can match. That covers `.*`, groups with an alternative that starts with a dot, and a dot that follows groups that can match nothing. Without `DOTMATCH`, a `**` cannot absorb a hidden name, so the last two are still affected.\n\nFor the cases that remain, the time grows as a power of the length of the path, and every `**` that is followed by text like this adds one to the power, wherever it is in the pattern. Other `**` in the pattern do not help. With one such `**` the time grows with the square of the length, which is cheap. With two or more, a path of a few kilobytes can take many seconds, and every one added makes it much worse. With `REALPATH`, every `**` counts. Measured, with a path that does not match and is made of one name that matches every gap, which is the worst case:\n\n| Shape, in a pattern with this many `**`, all but the last followed by text like this | 3 | 4 | 5 |\n|---|---|---|---|\n| Every gap has a group with a dot-starting alternative, `@(src\\|.h)`, on a path of `src/` | 2.6 s at 2 KB, over 20 s at 4 KB | 1.3 s at 500 B, over 20 s at 1 KB | 1.1 s at 250 B, over 20 s at 500 B |\n| `.*` between the `**` with `DOTMATCH` and without `NODOTDIR`, on a path of hidden names | 6.3 s at 2 KB | 4.3 s at 500 B, over 20 s at 1 KB | 4.5 s at 250 B, over 20 s at 500 B |\n| `REALPATH`, an existing path of `src/` whose last directory is a symlink | 0.26 s at 800 B | 13.6 s at 800 B | 15 s at 400 B |\n\nTimes depend on hardware. A path that mixes names, such as `src/test/`, is several times faster, and with `REALPATH` more than ten times, but it grows in the same way. A path that exists can be at most about 1 KB for `REALPATH` on most systems.\n\nWith one `**` followed by text like this, as in `**/@(src|.h)/**/*.py`, the same shapes grow only with the square of the length of the path: 0.06 to 0.11 s for a 4 KB path, 0.25 to 0.44 s for 8 KB, and 1 to 1.8 s for 16 KB. Other `**` do not add to this, and patterns without text like this are not affected by how many `**` they have: with the fix, 100 `**` separated by literals, `?`, classes, stars, number ranges, or plain groups take the same time as 3, and that time grows linearly with the length of the path (about 40 ms for a 1 MB path).\n\nThe last `**` of a pattern is also left alone, as what follows it can need it to match more, but that part grows only roughly linearly with the path.\n\n### Mitigation and workarounds\n\nUpgrade to `13.0`. Patterns that do not hit the cases above are then linear in the length of the path, however many `**` they have.\n\nTo avoid the first two cases above, enable `NODOTDIR` together with `DOTMATCH`. For the cases that remain, use at most one `**` that is followed by text like that in patterns that are applied to untrusted paths, or limit the length of those paths. With `REALPATH`, every `**` counts.\n\nIf you cannot upgrade, any of these reduces the risk:\n\n- Limit the length of paths that come from an untrusted source before matching them. With three `**`, a path of 1 KB takes under 0.1 s, and with four it takes about 0.5 s, on 12.0.4.\n- Use at most two `**` in patterns that are applied to untrusted paths. Two `**` take about 16 ms for a 3 KB path.\n- Do not enable `GLOBSTAR` for paths that an attacker controls if `**` is not needed.\n- Run the matching in a worker with a time limit so that one request cannot hold a core.\n- With `REALPATH`, only paths that exist are matched, which helps when an attacker cannot create the paths.\n\n### References\n\n- [GHSA-53pm-wgxf-c6qf](https://github.com/facelessuser/wcmatch/security/advisories/GHSA-53pm-wgxf-c6qf): multi-star patterns with default flags, fixed in 11.2.\n- The Security Considerations section of the documentation.\n\n### Credit\n\nReported by `msoltanov` and `GeniusKangaroo`.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "wcmatch",
+        "purl": "pkg:pypi/wcmatch"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "13.0.0"
+            }
+          ]
+        }
+      ],
+      "versions": [
+        "1.0",
+        "1.0.1",
+        "1.0.2",
+        "10.0",
+        "10.1",
+        "10.2",
+        "10.2.1",
+        "11.0",
+        "11.0.1",
+        "11.1",
+        "11.2",
+        "12.0",
+        "12.0.1",
+        "12.0.2",
+        "12.0.3",
+        "12.0.4",
+        "2.0",
+        "2.0.1",
+        "2.0.2",
+        "2.0.3",
+        "2.1",
+        "2.2",
+        "2.2.1",
+        "3.0",
+        "3.0.1",
+        "3.0.2",
+        "4.0",
+        "4.0.1",
+        "4.1",
+        "4.2",
+        "4.3",
+        "4.3.1",
+        "5.0",
+        "5.0.1",
+        "5.0.2",
+        "5.0.3",
+        "5.1",
+        "6.0",
+        "6.0.1",
+        "6.0.2",
+        "6.0.3",
+        "6.1",
+        "7.0",
+        "7.0.1",
+        "7.1",
+        "7.2",
+        "8.0",
+        "8.0.1",
+        "8.1",
+        "8.1.1",
+        "8.1.2",
+        "8.2",
+        "8.3",
+        "8.4",
+        "8.4.1",
+        "8.5",
+        "8.5.1",
+        "8.5.2",
+        "9.0"
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c= 12.0.4",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-5fhc-4v76-7q52/GHSA-5fhc-4v76-7q52.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/wcmatch/security/advisories/GHSA-5fhc-4v76-7q52"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-141598"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/wcmatch/commit/fffd25336b52b19fa75dcea21f4b8c179c735e0e"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/facelessuser/wcmatch"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/wcmatch/blob/12.0.4/wcmatch/_wcparse.py#L245-L247"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/facelessuser/wcmatch/releases/tag/13.0"
+    },
+    {
+      "type": "WEB",
+      "url": "https://www.vulncheck.com/advisories/wcmatch-before-13.0-redos-via-multiple-globstar-segments-in-handle-star"
+    }
+  ]
+}
