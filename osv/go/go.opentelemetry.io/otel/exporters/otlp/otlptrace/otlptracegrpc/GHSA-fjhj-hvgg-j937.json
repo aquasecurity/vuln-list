@@ -1,0 +1,253 @@
+{
+  "id": "GHSA-fjhj-hvgg-j937",
+  "modified": "2026-12-29T23:30:05.842783448Z",
+  "published": "2026-12-29T23:13:48Z",
+  "aliases": [
+    "CVE-2026-162186"
+  ],
+  "summary": "OpenTelemetry-Go: OTLP retry budget bypass on saturated throttle can block exports",
+  "details": "## Summary\n\nA retryable OTLP response can make the exporter retry loop bypass `RetryConfig.MaxElapsedTime`. In current HTTP exporter releases, a parseable `Retry-After` value of at least 9,223,372,037 seconds, or a sufficiently distant HTTP date, becomes `math.MaxInt64` as a `time.Duration`. The loop checks `elapsed + throttle \u003e maxElapsedTime`; that addition overflows, so it starts an effectively 292-year wait instead of rejecting a delay beyond the retry budget.\n\nWith OpenTelemetry Go v1.47.0's HTTP exporters, a synchronous trace export without a caller deadline can therefore block `span.End()` after one crafted response. This is a conditional availability issue in the SDK and its host application, not a vulnerability reachable through arbitrary telemetry input.\n\n## Affected component and configuration\n\nThe affected released Go module paths below all start with `go.opentelemetry.io/otel/exporters/otlp/`. The first affected version is the first published version in which a collector-controlled retry delay can reach the overflowing retry-budget comparison.\n\n| OTLP exporter module suffix | First affected published version | Latest release checked |\n| --- | --- | --- |\n| `otlptrace/otlptracegrpc` | `v1.0.0-RC1` | `v1.47.0` |\n| `otlptrace/otlptracehttp` | `v1.0.0-RC2` | `v1.47.0` |\n| `otlpmetric/otlpmetricgrpc` | `v0.21.0` | `v1.47.0` |\n| `otlpmetric/otlpmetrichttp` | `v0.26.0` | `v1.47.0` |\n| `otlplog/otlploggrpc` | `v0.5.0` | `v0.23.0` |\n| `otlplog/otlploghttp` | `v0.2.0-alpha` | `v0.23.0` |\n\nThree historical published modules carried the same reachable retry code before it moved into the concrete exporters: `otlptrace` from `v1.0.0-RC1` through `v1.2.0`, `otlpmetric` from `v0.21.0` through `v0.25.0`, and `internal/retry` from `v1.3.0` through its final `v1.17.0` release. The `otlptrace` base module first exposes the flaw through gRPC at RC1; its HTTP path begins at RC2. The retired monolithic `go.opentelemetry.io/otel/exporters/otlp` module through `v0.20.1` does not contain this retry-budget code and is not affected by this overflow.\n\nThese boundaries follow the [initial gRPC retry code](https://github.com/open-telemetry/opentelemetry-go/commit/f92a6d83610d2cac83b68ec89f7ada3d30553ab0), [trace HTTP retry adoption](https://github.com/open-telemetry/opentelemetry-go/pull/2095), [metric HTTP retry adoption](https://github.com/open-telemetry/opentelemetry-go/pull/2425), and the [HTTP log parser introduction](https://github.com/open-telemetry/opentelemetry-go/pull/5224), checked against the adjacent release tags.\n\n[Protocol issue #809](https://github.com/open-telemetry/opentelemetry-proto/issues/809) considered a general cap on large `Retry-After` values. This report concerns the Go retry-budget overflow, not the absence of a protocol-wide cap.\n\n- **Runtime reproduced by the reporter:** `otlptrace/otlptracehttp` v1.47.0 (release commit `66cfc9520e205b7d450183532772401bc2b6674c`) with default retry and timeout settings, a loopback endpoint configured with `WithEndpoint` and `WithInsecure`, and `sdk/trace.WithSyncer`. The reporter also reproduced the bypass with a two-second `MaxElapsedTime`.\n- **Source inspection:** all six current HTTP and gRPC exporters use the shared retry template at `internal/shared/otlp/retry/retry.go.tmpl`. HTTP trace and metric v1.47.0 and HTTP log v0.23.0 have the same generated retry logic. gRPC `RetryInfo.RetryDelay` can reach the same arithmetic; the gRPC paths were not run for this report. Current gRPC exporters have a default ten-second timeout, but `WithTimeout(0)` and a no-deadline caller leave an unbounded wait. In the earliest gRPC releases, `WithTimeout(0)` instead caused immediate cancellation; a very large configured timeout was needed for a long wait.\n- **Historical HTTP parsing:** before trace/metric v1.45.0 and log v0.21.0, HTTP `Retry-After` integers were interpreted as nanoseconds; a parseable `9223372036854775807` reaches the overflow. Since those releases, integers are interpreted as seconds and values of at least `9223372037` saturate to the same duration. The trigger size changed; the retry-budget flaw did not.\n- **Current development branch:** at `69dad8df23bee2b020c96869dd6e909dc9f8da6c`, the shared comparison is still present. PR #9080 added an overall export deadline for the HTTP client built by the exporter, bounding the default HTTP case to ten seconds. `WithHTTPClient` takes precedence over that timeout, and `WithTimeout(0)` disables it; with either option and no caller deadline, the wait remains unbounded by an export deadline. Default batch-processor and gRPC exports have their own deadlines.\n\n## Attacker capability\n\nThe attacker must control a retryable response from the configured OTLP collector or an intermediary, or be able to alter that response on the network path of a plaintext HTTP connection. A single HTTP 429, 502, 503, or 504 response with a suitable `Retry-After` header suffices. For example, `Retry-After: 9223372037` is a parseable input that reaches the saturation branch. No application-side input change or repeated response is needed. A remote party that cannot influence the collector response cannot trigger this path merely by sending telemetry or requests to the application.\n\n## Reachable behavior and missing protection\n\nAt the reviewed v1.47.0 commit:\n\n1. [`client.go:261-266`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/otlptracehttp/client.go#L261-L266) wraps retryable responses with their headers.\n2. [`client.go:409-422`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/otlptracehttp/client.go#L409-L422) converts an oversized but parseable `Retry-After` integer to `math.MaxInt64`; a far-future HTTP date can produce the same saturated duration.\n3. [`retry.go:106-115`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/otlptracehttp/internal/retry/retry.go#L106-L115) selects `delay := max(throttle, bOff)`, then checks `elapsed + throttle \u003e maxElapsedTime`. With a positive elapsed duration and `throttle == math.MaxInt64`, the addition wraps negative and the check fails. The subsequent timer waits for the selected maximum duration or context cancellation. The code is generated from the shared retry template.\n4. [`client.go:476-490`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/otlptracehttp/client.go#L476-L490) cancels the v1.47.0 HTTP export context on exporter shutdown but does not install an overall deadline. `http.Client.Timeout` limits an individual HTTP round trip, not the retry wait.\n5. [`simple_span_processor.go:67-106`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/sdk/trace/simple_span_processor.go#L67-L106) exports from `OnEnd` with `context.Background()` while holding `exporterMu`. Further `span.End()` calls wait on that mutex, and `TracerProvider.Shutdown(ctx)` cannot reach exporter shutdown while waiting to acquire it.\n\nUnder OpenTelemetry's security model, this is a bypass of a documented resource limit in the SDK, rather than ordinary backpressure or a collector outage. It is not an availability attack against an endpoint by an authenticated client. Direct exporter shutdown or cancellation of an export context can release a blocked wait; the `WithSyncer` path supplies no deadline to that export.\n\n## Security consequence and evidence\n\nThe immediate impact is loss of availability for work ending spans in an application using the synchronous processor. One affected export can hold the processor mutex after the collector recovers; later `span.End()` calls and provider shutdown can remain blocked. In an application whose workers end spans, subsequent blocked calls can exhaust those workers; this follows from the shared mutex and was not separately load-tested. No confidentiality or integrity impact has been established.\n\nThe reporter used a loopback HTTP server with `otlptracehttp` v1.47.0 and `sdktrace.WithSyncer(exp)`. `Retry-After: 3600` and `9223372036` failed promptly with \"max retry time would elapse\". Values `9223372037`, `99999999999999`, and `9223372036854775807`, as well as a year-9999 HTTP date, left `span.End()` blocked beyond the configured retry budget after one request; a second `span.End()` and `TracerProvider.Shutdown` also blocked. Direct exporter shutdown released the calls. A non-retryable 400 response returned immediately. A batch span processor with a three-second export timeout returned after that timeout.\n\nThe reporter observed each blocked case for at most about 13 seconds; the effectively indefinite wait follows from the timer duration and absence of a deadline on the tested path. An independent regression test against retry code identical to v1.47.0 substituted `math.MaxInt64` as the throttle and a recording wait function: the loop entered the wait instead of returning \"max retry time would elapse\". The HTTP metric/log and gRPC paths remain source-inspected rather than runtime-reproduced here.\n\nThe simple span processor is documented as not recommended for production use. The default batch-processor export timeouts and the default gRPC exporter timeout bound their corresponding calls; the current development branch's default HTTP timeout also bounds its default configuration. These protections do not enforce `MaxElapsedTime` itself and do not cover HTTP exports using `WithHTTPClient` or `WithTimeout(0)` without a caller deadline.\n\n## Severity assessment\n\n**Proposed CVSS-B: 6.9 (Medium)** — `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N`. This conservative assessment follows the [OpenTelemetry security policy](https://github.com/open-telemetry/.github/blob/main/SECURITY.md) and the [FIRST CVSS v4.0 guidance](https://www.first.org/cvss/v4.0/specification-document). The vulnerable system scored is the SDK together with its host application in the affected synchronous-export configuration.\n\n- **AV:N:** a configured collector can supply the response over a network; an on-path attacker against plaintext HTTP is another possible route.\n- **AC:L:** one fixed header value produces the failure deterministically; no mitigation bypass or race is required.\n- **AT:N:** the affected configuration is assumed for a Base assessment. The collector-controlled route requires no separate timing or network-injection condition. A nondefault processor choice alone does not justify `AT:P`.\n- **PR:N:** the attacker needs no privileges on the application.\n- **UI:N:** no human must act during exploitation once the exporter is running.\n- **VC:N, VI:N:** no disclosure or modification is demonstrated.\n- **VA:L:** one response blocks the synchronous export, later `span.End()` calls on that processor, and provider shutdown after the response is over. This interrupts application work using the processor, but a complete host-service denial or other direct serious consequence has not been demonstrated. A production application whose critical request workers all end spans synchronously could have a more severe outcome; that scenario remains untested.\n- **SC:N, SI:N, SA:N:** no separate subsequent system impact is established; the host application is part of the vulnerable system.\n\nThis score reflects the confirmed blocked-call impact and the limits of the evidence. The simple span processor is not recommended for production use. Default batch exports and the current development branch's default HTTP exporter have effective deadlines, so their availability impact is narrower.\n\n\n## Credit\n\nReported by Chris Purcell (L3Digital LLC; affiliated GitHub organization: @L3DigitalNet), with @Feldspar-AI-Agent as the reporting tool, as requested in the reporter's credit update.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "1.0.0-RC1"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "1.0.0-RC2"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.21.0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.26.0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.5.0"
+            },
+            {
+              "fixed": "0.24.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.2.0-alpha"
+            },
+            {
+              "fixed": "0.24.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "1.0.0-RC1"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c 1.3.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.21.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "last_known_affected_version_range": "\u003c 0.26.0",
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/internal/retry",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/internal/retry"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "1.3.0"
+            },
+            {
+              "last_affected": "1.17.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-fjhj-hvgg-j937/GHSA-fjhj-hvgg-j937.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-fjhj-hvgg-j937"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-162186"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/issues/8781"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/pull/9632"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/commit/46cb0502fa0e4f7f3ace44d9f6bea9f0f24b402c"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/open-telemetry/opentelemetry-go"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/exporters/otlp/otlplog/otlploggrpc/v0.24.0"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/exporters/otlp/otlptrace/otlptracehttp/v1.48.0"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/v1.48.0"
+    }
+  ]
+}

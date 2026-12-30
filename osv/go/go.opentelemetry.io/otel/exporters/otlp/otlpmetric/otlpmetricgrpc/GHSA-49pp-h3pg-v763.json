@@ -1,0 +1,207 @@
+{
+  "id": "GHSA-49pp-h3pg-v763",
+  "modified": "2026-12-29T23:30:05.845178245Z",
+  "published": "2026-12-29T23:14:59Z",
+  "aliases": [
+    "CVE-2026-162188"
+  ],
+  "summary": "OpenTelemetry-Go: Malformed HTTP input can cause loss of unrelated spans in an OTLP export batch",
+  "details": "### Summary\n\nThe OpenTelemetry Go OTLP exporters can place a string containing invalid UTF-8 into a protobuf string field. Protobuf marshaling then rejects the entire export request. In a reproduced trace configuration, an unauthenticated HTTP request supplies the malformed string through its `User-Agent` header. When the resulting span shares a batch with spans from other requests, none of the spans in that batch reach the collector. Repeated malformed requests can cause continuing trace loss while the application continues serving requests.\n\n### Affected configuration and attacker capability\n\nThe reporter reproduced this with `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` v0.72.0, OpenTelemetry Go SDK and OTLP/HTTP trace exporter v1.47.0, and a `BatchSpanProcessor`. The HTTP endpoint accepted requests without authentication. The attacker controls request metadata bytes, such as `User-Agent`; they need no collector credentials, application account, or cooperation from another user. Affected OTLP trace, metric, and log exporter modules and their version ranges are listed in the advisory's affected products. The same invalid-UTF-8 conversion existed in those modules, although an unauthenticated network path was reproduced only for the trace configuration.\n\n### Reachability and root cause\n\nAt reviewed revision `opentelemetry-go-contrib` `0c76f6137a2ceea80984d55e3de165924d823f71` (otelhttp v0.72.0), [the handler records request attributes](https://github.com/open-telemetry/opentelemetry-go-contrib/blob/0c76f6137a2ceea80984d55e3de165924d823f71/instrumentation/net/http/otelhttp/handler.go#L98-L101) and [the semantic-convention code copies `User-Agent` into an attribute](https://github.com/open-telemetry/opentelemetry-go-contrib/blob/0c76f6137a2ceea80984d55e3de165924d823f71/instrumentation/net/http/otelhttp/internal/semconv/server.go#L133-L135) [without changing its bytes](https://github.com/open-telemetry/opentelemetry-go-contrib/blob/0c76f6137a2ceea80984d55e3de165924d823f71/instrumentation/net/http/otelhttp/internal/semconv/server.go#L194-L196).\n\nAt reviewed revision `opentelemetry-go` `66cfc9520e205b7d450183532772401bc2b6674c` (v1.47.0), [the trace converter writes a string attribute directly to OTLP `AnyValue.StringValue`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/internal/tracetransform/attribute.go#L86-L89), [the OTLP/HTTP exporter calls `proto.Marshal`](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlptrace/otlptracehttp/client.go#L274-L286), and [the batch processor clears a batch even when export returns an error](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/sdk/trace/batch_span_processor.go#L298-L310). Corresponding raw-string conversions existed in the [metric](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlpmetric/otlpmetricgrpc/internal/transform/attribute.go#L81-L84) and [log](https://github.com/open-telemetry/opentelemetry-go/blob/66cfc9520e205b7d450183532772401bc2b6674c/exporters/otlp/otlplog/otlploggrpc/internal/transform/log.go#L206-L209) converters. The missing protection is valid-UTF-8 handling before protobuf serialization, rather than a collector-side failure.\n\n### Reproduction and existing protections\n\nThe following reproducer and observed output were supplied by the reporter; the full program was not independently rerun as part of this advisory edit. It compares a clean batch, a batch containing clean and malformed requests, and a later clean batch.\n\n1. Set up an instrumented Go program:\n\n```go\npackage main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"io\"\n\t\"log\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"strings\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp\"\n\t\"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp\"\n\tsdktrace \"go.opentelemetry.io/otel/sdk/trace\"\n)\n\nfunc main() {\n\t// Stand-in collector: count received export requests.\n\tvar exports atomic.Int64\n\tsink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tio.Copy(io.Discard, r.Body)\n\t\texports.Add(1)\n\t\tw.WriteHeader(http.StatusOK)\n\t}))\n\tdefer sink.Close()\n\n\tctx := context.Background()\n\texp, err := otlptracehttp.New(ctx,\n\t\totlptracehttp.WithEndpoint(strings.TrimPrefix(sink.URL, \"http://\")),\n\t\totlptracehttp.WithInsecure())\n\tif err != nil {\n\t\tlog.Fatal(err)\n\t}\n\ttp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp,\n\t\tsdktrace.WithBatchTimeout(time.Hour))) // Flush manually for repeatability.\n\tdefer tp.Shutdown(ctx)\n\n\tmux := http.NewServeMux()\n\tmux.Handle(\"/\", otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tfmt.Fprintln(w, \"ok\")\n\t}), \"repro\", otelhttp.WithTracerProvider(tp)))\n\n\t// Local test helper, outside instrumentation. Not for production use.\n\tmux.HandleFunc(\"/flush\", func(w http.ResponseWriter, r *http.Request) {\n\t\tbefore := exports.Load()\n\t\terr := tp.ForceFlush(r.Context())\n\t\tfmt.Fprintf(w, \"export requests=%d; error=%v\\n\", exports.Load()-before, err)\n\t})\n\n\tlog.Println(\"listening on 127.0.0.1:18080\")\n\tlog.Fatal(http.ListenAndServe(\"127.0.0.1:18080\", mux))\n}\n```\n\n2. Build and run\n\n```sh\ngo mod init otel-utf8-repro\ngo get go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp@v0.72.0 \\\n       go.opentelemetry.io/otel/sdk@v1.47.0 \\\n       go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0\ngo run .\n```\n\n3. In another terminal\n\n```sh\nbase=http://127.0.0.1:18080\n\n# Clean batch: exports successfully.\ncurl -fsS \"$base/clean\"\ncurl -fsS \"$base/flush\"\n\n# One clean request plus one malformed request: neither span exports.\ncurl -fsS \"$base/clean\"\ncurl -fsS -H $'User-Agent: test-\\xff' \"$base/poison\"\ncurl -fsS \"$base/flush\"\n\n# Later clean batch: exports successfully again.\ncurl -fsS \"$base/clean\"\ncurl -fsS \"$base/flush\"\n```\n\nReported results:\n\n```\nexport requests=1; error=\u003cnil\u003e\nexport requests=0; error=traces export: failed to marshal request body in protobuf: string field contains invalid UTF-8\nexport requests=1; error=\u003cnil\u003e\n```\n\nThe reporter observed one collector request for the first clean batch, zero for the mixed batch with `string field contains invalid UTF-8`, and one for the later clean batch. The reporter also observed the issue with `X-Forwarded-For` and a percent-encoded URL path, and reported that an attribute length limit did not prevent it. Collector authentication cannot prevent this specific failure because marshaling fails before the request is sent. Export errors are reported through the OTel error handler; a later clean batch can succeed.\n\n### Security consequence and limits\n\nThe demonstrated impact is loss of telemetry from the poisoned batch, including spans for unrelated requests. Repeated malformed requests may keep causing batch losses. The report does not demonstrate an application request failure, disclosure of information, modification of persisted traces, collector compromise, or a tenant boundary crossing. Whether the lost traces serve a security audit function depends on the application. The historical vulnerable-version ranges in the affected-products metadata are inferred from the conversion behavior; the reporter directly tested only the versions above. The network reachability of the same weakness in the log and metric exporters was not independently reproduced.\n\n### Fix and workaround\n\n[The merged fix at `273e786fe2aae64cda7146a280a780677d53fb46`](https://github.com/open-telemetry/opentelemetry-go/commit/273e786fe2aae64cda7146a280a780677d53fb46) converts invalid-UTF-8 attribute and log-body string values to OTLP bytes values and replaces invalid UTF-8 in fields that must remain strings. [Release PR #9588](https://github.com/open-telemetry/opentelemetry-go/pull/9588) proposes first patched versions 1.48.0 for the stable trace and metric exporters and 0.24.0 for the experimental log exporters. Those releases are not yet published at the time of this draft.\n\nUntil patched exporter versions are available, applications can validate or normalize untrusted strings before recording them as telemetry. For the reproduced HTTP path, this must happen before `otelhttp` records request metadata. This is application-specific and may not cover values recorded by other instrumentation.\n\n### CVSS v4.0 Base severity\n\n**6.9 Medium** — `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N`.\n\nThe vulnerable system scored is the instrumented application together with its OpenTelemetry SDK and exporter in the reproduced network-facing configuration.\n\n- **AV:N:** The attacker sends an HTTP request over the network.\n- **AC:L:** A malformed header value is sufficient; no complex sequence is needed.\n- **AT:N:** No additional prerequisite beyond the vulnerable configuration is required. Repetition can reach ordinary export batches.\n- **PR:N:** The reproduced endpoint accepts the request without authentication.\n- **UI:N:** No action by another human user is needed.\n- **VC:N:** The report shows no information disclosure.\n- **VI:N:** The demonstrated effect is omission before export, with no modification of existing telemetry records or application data shown.\n- **VA:L:** Export of affected batches is interrupted, while the application continues to serve requests and later clean batches export successfully.\n- **SC:N:** No subsequent-system information disclosure is shown.\n- **SI:N:** No collector data modification or other subsequent-system integrity impact is shown.\n- **SA:N:** The collector remains available; the affected batch never reaches it.",
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "1.48.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.24.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    },
+    {
+      "package": {
+        "ecosystem": "Go",
+        "name": "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp",
+        "purl": "pkg:golang/go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "0.24.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "source": "https://github.com/github/advisory-database/blob/main/advisories/github-reviewed/2026/12/GHSA-49pp-h3pg-v763/GHSA-49pp-h3pg-v763.json"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-49pp-h3pg-v763"
+    },
+    {
+      "type": "ADVISORY",
+      "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-162188"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/pull/9588"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/commit/273e786fe2aae64cda7146a280a780677d53fb46"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://github.com/open-telemetry/opentelemetry-go"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/exporters/otlp/otlplog/otlploggrpc/v0.24.0"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/exporters/otlp/otlptrace/otlptracehttp/v1.48.0"
+    },
+    {
+      "type": "WEB",
+      "url": "https://github.com/open-telemetry/opentelemetry-go/releases/tag/v1.48.0"
+    }
+  ]
+}
